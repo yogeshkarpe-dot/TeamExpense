@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
+using TeamExpense.Api.Auth;
 using TeamExpense.Api.Domain;
 using TeamExpense.Api.Dtos;
 using TeamExpense.Api.Services;
@@ -68,5 +70,49 @@ public sealed class ExpensesController : ControllerBase
 
         return Ok(result);
     }
-}
 
+    [HttpGet("monthly-total")]
+    [ProducesResponseType<MonthlyTotalResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<MonthlyTotalResponse>> GetMonthlyTotalAsync(
+        [FromQuery] int? year,
+        [FromQuery] int? month,
+        CancellationToken cancellationToken)
+    {
+        var total = await _expenseService.GetMonthlyTotalAsync(year, month, cancellationToken);
+        return Ok(total);
+    }
+
+    [HttpPost("{id:guid}/approve")]
+    [Authorize(Policy = ApiKeyAuthenticationHandler.ApproverPermission)]
+    [ProducesResponseType<ExpenseResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<ExpenseResponse>> ApproveAsync(
+        Guid id,
+        CancellationToken cancellationToken)
+    {
+        var expense = await _expenseService.ApproveAsync(id, cancellationToken);
+        return Ok(expense);
+    }
+
+    [HttpPost("{id:guid}/reject")]
+    [Authorize(Policy = ApiKeyAuthenticationHandler.ApproverPermission)]
+    [ProducesResponseType<ExpenseResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<ExpenseResponse>> RejectAsync(
+        Guid id,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] RejectExpenseRequest? request,
+        CancellationToken cancellationToken)
+    {
+        var expense = await _expenseService.RejectAsync(id, request?.Reason, cancellationToken);
+        return Ok(expense);
+    }
+}

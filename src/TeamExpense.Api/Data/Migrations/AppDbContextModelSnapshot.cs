@@ -95,6 +95,7 @@ namespace TeamExpense.Api.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Status")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasMaxLength(32)
                         .HasColumnType("TEXT");
@@ -149,6 +150,9 @@ namespace TeamExpense.Api.Data.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTime?>("NextAttemptAtUtc")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("PayloadJson")
                         .IsRequired()
                         .HasColumnType("TEXT");
@@ -162,7 +166,7 @@ namespace TeamExpense.Api.Data.Migrations
 
                     b.HasIndex("ExpenseId");
 
-                    b.HasIndex("ProcessedAtUtc", "CreatedAtUtc");
+                    b.HasIndex("ProcessedAtUtc", "NextAttemptAtUtc", "CreatedAtUtc");
 
                     b.ToTable("OutboxMessages", (string)null);
                 });

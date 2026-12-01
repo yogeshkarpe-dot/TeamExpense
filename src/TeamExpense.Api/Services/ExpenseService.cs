@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TeamExpense.Api.Auth;
 using TeamExpense.Api.Data;
@@ -7,6 +8,21 @@ using TeamExpense.Api.Dtos;
 using TeamExpense.Api.Exceptions;
 
 namespace TeamExpense.Api.Services;
+
+public static class OutboxEventTypes
+{
+    public const string ExpenseApproved = "ExpenseApproved";
+}
+
+public sealed record ExpenseApprovedEvent(
+    Guid ExpenseId,
+    Guid CompanyId,
+    Guid SubmittedByUserId,
+    Guid ReviewedByUserId,
+    long AmountMinorUnits,
+    string Currency,
+    DateOnly ExpenseDate,
+    DateTime ApprovedAtUtc);
 
 public interface IExpenseService
 {
@@ -19,6 +35,9 @@ public interface IExpenseService
         int page,
         int pageSize,
         CancellationToken cancellationToken);
+    Task<ExpenseResponse> ApproveAsync(Guid id, CancellationToken cancellationToken);
+    Task<ExpenseResponse> RejectAsync(Guid id, string? reason, CancellationToken cancellationToken);
+    Task<MonthlyTotalResponse> GetMonthlyTotalAsync(int? year, int? month, CancellationToken cancellationToken);
 }
 
 public sealed class ExpenseService : IExpenseService
@@ -47,15 +66,18 @@ public sealed class ExpenseService : IExpenseService
     private readonly AppDbContext _db;
     private readonly ITenantContext _tenantContext;
     private readonly IDuplicateDetector _duplicateDetector;
+    private readonly IMonthlyTotalCache _monthlyTotalCache;
 
     public ExpenseService(
         AppDbContext db,
         ITenantContext tenantContext,
-        IDuplicateDetector duplicateDetector)
+        IDuplicateDetector duplicateDetector,
+        IMonthlyTotalCache monthlyTotalCache)
     {
         _db = db;
         _tenantContext = tenantContext;
         _duplicateDetector = duplicateDetector;
+        _monthlyTotalCache = monthlyTotalCache;
     }
 
     public async Task<CreateExpenseResponse> CreateAsync(
@@ -104,6 +126,8 @@ public sealed class ExpenseService : IExpenseService
 
         _db.Expenses.Add(expense);
         await _db.SaveChangesAsync(cancellationToken);
+
+        _monthlyTotalCache.Invalidate(companyId, expenseDate);
 
         return new CreateExpenseResponse(MapToResponse(expense), warnings);
     }
@@ -172,6 +196,117 @@ public sealed class ExpenseService : IExpenseService
             .ToListAsync(cancellationToken);
 
         return new PagedResponse<ExpenseResponse>(items, page, pageSize, totalCount, totalPages);
+    }
+
+    public Task<ExpenseResponse> ApproveAsync(Guid id, CancellationToken cancellationToken) =>
+        TransitionPendingExpenseAsync(id, ExpenseStatus.Approved, rejectionReason: null, cancellationToken);
+
+    public Task<ExpenseResponse> RejectAsync(Guid id, string? reason, CancellationToken cancellationToken)
+    {
+        var normalizedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
+        if (normalizedReason is { Length: > 500 })
+        {
+            throw new ValidationException("Rejection reason cannot exceed 500 characters.");
+        }
+
+        return TransitionPendingExpenseAsync(id, ExpenseStatus.Rejected, normalizedReason, cancellationToken);
+    }
+
+    public Task<MonthlyTotalResponse> GetMonthlyTotalAsync(
+        int? year,
+        int? month,
+        CancellationToken cancellationToken)
+    {
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var targetYear = year ?? today.Year;
+        var targetMonth = month ?? today.Month;
+
+        if (targetYear is < 1 or > 9999)
+        {
+            throw new ValidationException("Year must be between 1 and 9999.");
+        }
+
+        if (targetMonth is < 1 or > 12)
+        {
+            throw new ValidationException("Month must be between 1 and 12.");
+        }
+
+        return _monthlyTotalCache.GetMonthlyTotalAsync(
+            _tenantContext.CompanyId,
+            targetYear,
+            targetMonth,
+            cancellationToken);
+    }
+
+    private async Task<ExpenseResponse> TransitionPendingExpenseAsync(
+        Guid id,
+        ExpenseStatus targetStatus,
+        string? rejectionReason,
+        CancellationToken cancellationToken)
+    {
+        var currentUserId = _tenantContext.UserId;
+        var expense = await _db.Expenses
+            .FirstOrDefaultAsync(e => e.Id == id, cancellationToken)
+            ?? throw new NotFoundException($"Expense '{id}' was not found.");
+
+        if (expense.SubmittedByUserId == currentUserId)
+        {
+            throw new ForbiddenException("Users cannot approve or reject their own expense.");
+        }
+
+        if (expense.Status != ExpenseStatus.Pending)
+        {
+            var action = targetStatus == ExpenseStatus.Approved ? "approved" : "rejected";
+            throw new ConflictException(
+                $"Only pending expenses can be {action}. Current status is '{expense.Status}'.");
+        }
+
+        var now = DateTime.UtcNow;
+        expense.Status = targetStatus;
+        expense.RejectionReason = rejectionReason;
+        expense.ReviewedByUserId = currentUserId;
+        expense.ReviewedAtUtc = now;
+        expense.UpdatedAtUtc = now;
+        expense.ConcurrencyToken = Guid.NewGuid();
+
+        if (targetStatus == ExpenseStatus.Approved)
+        {
+            var payload = JsonSerializer.Serialize(new ExpenseApprovedEvent(
+                expense.Id,
+                expense.CompanyId,
+                expense.SubmittedByUserId,
+                currentUserId,
+                expense.AmountMinorUnits,
+                expense.Currency,
+                expense.ExpenseDate,
+                now));
+
+            _db.OutboxMessages.Add(new OutboxMessage
+            {
+                Id = Guid.NewGuid(),
+                CompanyId = expense.CompanyId,
+                ExpenseId = expense.Id,
+                EventType = OutboxEventTypes.ExpenseApproved,
+                PayloadJson = payload,
+                CreatedAtUtc = now,
+                Attempts = 0
+            });
+        }
+
+        try
+        {
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            throw new ConflictException(
+                "The expense was modified concurrently by another request. Please refresh and retry.",
+                ex);
+        }
+
+        _monthlyTotalCache.Invalidate(expense.CompanyId, expense.ExpenseDate);
+
+        return MapToResponse(expense);
     }
 
     private static long ConvertToMinorUnits(decimal amount)

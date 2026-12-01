@@ -26,6 +26,12 @@ public sealed class CreateExpenseRequest
     public string Category { get; set; } = string.Empty;
 }
 
+public sealed class RejectExpenseRequest
+{
+    [StringLength(500)]
+    public string? Reason { get; set; }
+}
+
 public sealed record ExpenseResponse(
     Guid Id,
     Guid CompanyId,
@@ -61,3 +67,12 @@ public sealed record PagedResponse<T>(
     int PageSize,
     int TotalCount,
     int TotalPages);
+
+public sealed record MonthlyTotalResponse(
+    Guid CompanyId,
+    int Year,
+    int Month,
+    long TotalMinorUnits,
+    decimal TotalAmount,
+    string Currency,
+    DateTime ComputedAtUtc);

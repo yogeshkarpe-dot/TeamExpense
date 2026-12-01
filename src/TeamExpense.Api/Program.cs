@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Scalar.AspNetCore;
 using TeamExpense.Api.Auth;
+using TeamExpense.Api.Background;
 using TeamExpense.Api.Data;
 using TeamExpense.Api.Exceptions;
 using TeamExpense.Api.Services;
@@ -12,10 +13,13 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.Configure<DemoAuthOptions>(
     builder.Configuration.GetSection(DemoAuthOptions.SectionName));
+builder.Services.Configure<OutboxOptions>(
+    builder.Configuration.GetSection(OutboxOptions.SectionName));
 
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
 builder.Services.AddSingleton<SqlitePragmaInterceptor>();
+builder.Services.AddMemoryCache();
 
 builder.Services.AddDbContext<AppDbContext>((sp, options) =>
 {
@@ -30,7 +34,12 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
 builder.Services.AddSingleton<ISystemDbContextFactory, SystemDbContextFactory>();
 builder.Services.AddScoped<DatabaseInitializer>();
 builder.Services.AddScoped<IDuplicateDetector, DuplicateDetector>();
+builder.Services.AddScoped<IMonthlyTotalCache, MonthlyTotalCache>();
 builder.Services.AddScoped<IExpenseService, ExpenseService>();
+
+builder.Services.AddScoped<IApprovalNotificationSender, LoggingApprovalNotificationSender>();
+builder.Services.AddScoped<IOutboxProcessor, OutboxProcessor>();
+builder.Services.AddHostedService<OutboxProcessorHostedService>();
 
 builder.Services
     .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)

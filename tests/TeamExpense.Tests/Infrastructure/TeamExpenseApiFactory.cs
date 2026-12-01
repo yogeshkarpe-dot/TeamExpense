@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -7,7 +8,10 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using TeamExpense.Api.Auth;
+using TeamExpense.Api.Background;
 using TeamExpense.Api.Data;
 using TeamExpense.Api.Domain;
 using TeamExpense.Api.Exceptions;
@@ -22,7 +26,9 @@ namespace TeamExpense.Tests.Infrastructure;
 public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
     private readonly string _tempDirectory;
-    private readonly string _databasePath;
+    private readonly bool _ownsTempDirectory;
+    private readonly bool _disableOutboxWorker;
+    private readonly Action<IServiceCollection>? _configureTestServices;
 
     public const string AcmeEmployeeKey = "demo-acme-employee-key";
     public const string AcmeApproverKey = "demo-acme-approver-key";
@@ -30,13 +36,42 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
     public const string GlobexApproverKey = "demo-globex-approver-key";
 
     public TeamExpenseApiFactory()
+        : this(existingDatabasePath: null, disableOutboxWorker: false, configureTestServices: null)
     {
-        _tempDirectory = Path.Combine(Path.GetTempPath(), "teamexpense-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(_tempDirectory);
-        _databasePath = Path.Combine(_tempDirectory, "teamexpense-test.db");
     }
 
-    public string ConnectionString => $"Data Source={_databasePath}";
+    private TeamExpenseApiFactory(
+        string? existingDatabasePath,
+        bool disableOutboxWorker,
+        Action<IServiceCollection>? configureTestServices)
+    {
+        _disableOutboxWorker = disableOutboxWorker;
+        _configureTestServices = configureTestServices;
+
+        if (string.IsNullOrWhiteSpace(existingDatabasePath))
+        {
+            _tempDirectory = Path.Combine(Path.GetTempPath(), "teamexpense-tests", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_tempDirectory);
+            DatabasePath = Path.Combine(_tempDirectory, "teamexpense-test.db");
+            _ownsTempDirectory = true;
+        }
+        else
+        {
+            _tempDirectory = Path.GetDirectoryName(existingDatabasePath)!;
+            DatabasePath = existingDatabasePath;
+            _ownsTempDirectory = false;
+        }
+    }
+
+    public string DatabasePath { get; }
+    public string ConnectionString => $"Data Source={DatabasePath}";
+    public ConcurrentQueue<string> CapturedLogs { get; } = new();
+
+    public static TeamExpenseApiFactory Create(
+        string? existingDatabasePath = null,
+        bool disableOutboxWorker = false,
+        Action<IServiceCollection>? configureTestServices = null) =>
+        new(existingDatabasePath, disableOutboxWorker, configureTestServices);
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -46,13 +81,34 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
         {
             config.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ConnectionStrings:DefaultConnection"] = ConnectionString
+                ["ConnectionStrings:DefaultConnection"] = ConnectionString,
+                ["Outbox:PollingIntervalMs"] = "100"
             });
+        });
+
+        builder.ConfigureLogging(logging =>
+        {
+            logging.AddProvider(new CapturingLoggerProvider(CapturedLogs));
         });
 
         builder.ConfigureServices(services =>
         {
             services.AddTransient<IStartupFilter, TestProbeStartupFilter>();
+
+            if (_disableOutboxWorker)
+            {
+                var hostedDescriptors = services
+                    .Where(d => d.ServiceType == typeof(IHostedService) &&
+                                d.ImplementationType == typeof(OutboxProcessorHostedService))
+                    .ToArray();
+
+                foreach (var descriptor in hostedDescriptors)
+                {
+                    services.Remove(descriptor);
+                }
+            }
+
+            _configureTestServices?.Invoke(services);
         });
     }
 
@@ -78,9 +134,36 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
         await base.DisposeAsync();
         SqliteConnection.ClearAllPools();
 
-        if (Directory.Exists(_tempDirectory))
+        if (_ownsTempDirectory && Directory.Exists(_tempDirectory))
         {
             Directory.Delete(_tempDirectory, recursive: true);
+        }
+    }
+
+    private sealed class CapturingLoggerProvider(ConcurrentQueue<string> logs) : ILoggerProvider
+    {
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(categoryName, logs);
+        public void Dispose() { }
+
+        private sealed class CapturingLogger(string category, ConcurrentQueue<string> logs) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (!IsEnabled(logLevel))
+                {
+                    return;
+                }
+
+                logs.Enqueue($"[{logLevel}] {category}: {formatter(state, exception)}");
+            }
         }
     }
 
@@ -152,4 +235,3 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
 
     public sealed record WriteCompanyRequest(Guid TargetCompanyId);
 }
-

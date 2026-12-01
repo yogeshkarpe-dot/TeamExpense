@@ -45,14 +45,14 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 - **Endpoints:** `POST /api/expenses/{id}/approve`, `POST /api/expenses/{id}/reject` (optional rejection reason).
 - **Business Rules:**
   - Caller must satisfy the `Approver` policy (`403 Forbidden` otherwise).
-  - Caller cannot approve or reject their own expense (`SubmittedByUserId == currentUserId` → `400 Bad Request` or `409 Conflict` / `403 Forbidden`—explicitly `400`/`409` `ProblemDetails`; see Assumptions).
+  - Caller cannot approve or reject their own expense (`SubmittedByUserId == currentUserId` → `403 Forbidden` `ProblemDetails`).
   - Only `Pending` expenses can transition to `Approved` or `Rejected` (already `Approved`, `Rejected`, or `Paid` → `409 Conflict` with clear `ProblemDetails` message).
-  - Optimistic concurrency token prevents concurrent double-approval/race conditions (`DbUpdateConcurrencyException` → `409 Conflict`).
-- **Outbox:** Approving an expense atomically inserts an `OutboxMessage` in the same database transaction (`SaveChangesAsync`).
+  - Optimistic concurrency token (`Expense.Status` and `ConcurrencyToken`) prevents concurrent double-approval/race conditions (`DbUpdateConcurrencyException` → `409 Conflict`).
+- **Outbox:** Approving an expense atomically inserts an `OutboxMessage` in the same database transaction (`SaveChangesAsync`). Rejecting never creates an approval notification.
 
 **Acceptance Criteria:**
 - Non-approver receives `403 Forbidden`.
-- Approver approving own expense receives `400`/`409` `ProblemDetails` with a clear error message, and status remains unchanged.
+- Approver approving/rejecting own expense receives `403 Forbidden` `ProblemDetails` with a clear error message, and status remains unchanged.
 - Re-approving an already approved (or rejected/paid) expense receives `409 Conflict` `ProblemDetails` with a clear error message.
 - Successful approval updates status to `Approved`, invalidates the company's monthly total cache for that month, and persists an `OutboxMessage` in the same transaction.
 
@@ -71,7 +71,8 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 
 ## 6. Persistent Outbox Notification Processing
 
-- **Mechanism:** `BackgroundService` polls `OutboxMessages` where `ProcessedAtUtc IS NULL` on a short interval (e.g. every 2 seconds) and processes pending approval notifications by logging structured notification details via `ILogger`, then sets `ProcessedAtUtc`.
+- **Mechanism:** A single-instance `BackgroundService` (`OutboxProcessorHostedService`) uses `IServiceScopeFactory` to poll `OutboxMessages` where `ProcessedAtUtc IS NULL` in bounded batches, dispatches/logs notifications with the unique `OutboxMessage.Id` via `ILogger`, and sets `ProcessedAtUtc` only after successful delivery. Failures record `Attempts`, `LastError`, and `NextAttemptAtUtc` using bounded exponential backoff.
+- **Delivery Semantics:** Provides **at-least-once** delivery (not exactly-once): if the process crashes after logging/sending a notification but before committing `ProcessedAtUtc`, the message remains unprocessed and is retried on startup.
 - **Crash Recovery:** Because the `OutboxMessage` commits in the same transaction as the `Approved` status, if the process crashes before the worker runs, the pending message is picked up automatically after restart.
 
 **Acceptance Criteria:**
@@ -114,7 +115,7 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 
 1. **Money & Currency:** Single currency (`USD`, 2 decimal places) stored as `long AmountMinorUnits` (cents). Input accepts decimal amount (rounded/validated to 2 decimal places) or minor units; API responses return both `amountMinorUnits` and formatted decimal `amount` for clarity.
 2. **Monthly Total Status Scope:** Monthly total sums all non-`Rejected` expenses (`Pending`, `Approved`, `Paid`) for `(CompanyId, Year, Month)` based on `ExpenseDate`. Invalidation occurs on Submit, Approve, Reject, and Payment so any change updates the cached total immediately.
-3. **Self-Approval Error Code:** Self-approval/self-rejection returns `403 Forbidden` or `409 Conflict` (`ProblemDetails`)—we standardize on `400 Bad Request` or `409 Conflict`? Let's standardize on `409 Conflict` (business rule violation on the resource state/actor) or `403 Forbidden` (actor forbidden from approving own expense). Standardizing on `400 Bad Request` / `409 Conflict` with a clear `ProblemDetails` `detail` distinguishes business rule failures from missing `Approver` role (`403`). We will use `409 Conflict` for business rule violations (self-approval, already approved/rejected, concurrency conflict) and `403 Forbidden` for missing `Approver` permission.
+3. **Self-Approval Error Code:** Missing `Approver` permission and self-approval/self-rejection both return `403 Forbidden` (`ProblemDetails`), while invalid state transitions and concurrency conflicts return `409 Conflict`.
 4. **Duplicate Check Threshold:** Text similarity uses token-based Jaccard similarity (`|A ∩ B| / |A ∪ B|`) after normalizing case, punctuation, and whitespace, with a default threshold of `0.60`.
 5. **Webhook Caller:** `POST /webhooks/payment` is called by an external payment provider without a tenant API key; it authenticates via `X-Webhook-Secret` and resolves the target `Expense` by `ExpenseId` (bypassing user tenant filters after secret validation).
 6. **Outbox Delivery:** Logging a structured message via `ILogger` satisfies notification delivery per `ASSIGNMENT.md`.

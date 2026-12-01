@@ -40,7 +40,7 @@ public sealed class OutboxMessageConfiguration : IEntityTypeConfiguration<Outbox
             .HasForeignKey(m => m.ExpenseId)
             .OnDelete(DeleteBehavior.Cascade);
 
-        builder.HasIndex(m => new { m.ProcessedAtUtc, m.CreatedAtUtc });
+        builder.HasIndex(m => new { m.ProcessedAtUtc, m.NextAttemptAtUtc, m.CreatedAtUtc });
     }
 }
 

@@ -38,7 +38,8 @@ public sealed class ExpenseConfiguration : IEntityTypeConfiguration<Expense>
         builder.Property(e => e.Status)
             .IsRequired()
             .HasConversion<string>()
-            .HasMaxLength(32);
+            .HasMaxLength(32)
+            .IsConcurrencyToken();
 
         builder.Property(e => e.RejectionReason)
             .HasMaxLength(500);

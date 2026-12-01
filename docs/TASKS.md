@@ -24,15 +24,15 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 - **Verify:** Unit and real-SQLite integration tests (including 100k-row composite index query plan & timing check) pass.
 
 ## Milestone 4: Approve/Reject, Concurrency, Outbox & Monthly Total Cache (~60 min)
-- [ ] Implement `MonthlyTotalCache` (`IMemoryCache` keyed by `CompanyId` + `Year` + `Month`, invalidation on create/approve/reject/pay) and `GET /api/expenses/monthly-total`.
-- [ ] Implement `POST /api/expenses/{id}/approve` and `POST /api/expenses/{id}/reject` with:
+- [ ] Implement and test `MonthlyTotalCache` (`IMemoryCache` keyed by `CompanyId` + `Year` + `Month`, invalidation on create/approve/reject/pay) and `GET /api/expenses/monthly-total` (implementation wired; cache tests pending).
+- [x] Implement `POST /api/expenses/{id}/approve` and `POST /api/expenses/{id}/reject` with:
   - `Approver` policy check (`403`)
-  - Self-approval/rejection guard (`409`)
-  - Valid state transition check (`Pending` only → `409` otherwise)
-  - Optimistic concurrency token update (`DbUpdateConcurrencyException` → `409`)
-  - Atomic `OutboxMessage` insertion on approval + cache invalidation
-- [ ] Implement `OutboxProcessorHostedService` (`BackgroundService`) polling unprocessed `OutboxMessages`, logging notifications via `ILogger`, and marking `ProcessedAtUtc`.
-- **Verify:** Approval writes outbox row, background worker logs & marks processed, cache invalidates on state change.
+  - Self-approval/rejection guard (`403`)
+  - Valid state transition check (`Pending` only → `409` otherwise; `Approved`/`Rejected` terminal)
+  - Optimistic concurrency token on `Expense.Status` (`DbUpdateConcurrencyException` caught → `409`)
+  - Atomic `OutboxMessage` (`ExpenseApproved`) insertion on approval only + cache invalidation
+- [x] Implement `OutboxProcessor` and single-instance `OutboxProcessorHostedService` (`BackgroundService` using `IServiceScopeFactory` and `ISystemDbContextFactory`), logging unique `OutboxMessage.Id`, marking `ProcessedAtUtc` only after success, bounded exponential backoff retry, cancellation handling, and crash recovery (at-least-once semantics).
+- **Verify:** Approval, rejection, concurrency token, and outbox crash-recovery/backoff tests pass; monthly total cache verification pending.
 
 ## Milestone 5: Payment Webhook Idempotency (~30 min)
 - [ ] Configure `Webhook:Secret` and implement `POST /webhooks/payment` with `X-Webhook-Secret` validation (`401` on invalid/missing).
