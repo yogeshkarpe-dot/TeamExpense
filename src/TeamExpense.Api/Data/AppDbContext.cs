@@ -51,7 +51,6 @@ public sealed class AppDbContext : DbContext
         modelBuilder.Entity<User>().HasQueryFilter(u => u.CompanyId == CurrentCompanyId);
         modelBuilder.Entity<Expense>().HasQueryFilter(e => e.CompanyId == CurrentCompanyId);
         modelBuilder.Entity<OutboxMessage>().HasQueryFilter(m => m.CompanyId == CurrentCompanyId);
-        modelBuilder.Entity<PaymentWebhookEvent>().HasQueryFilter(w => w.CompanyId == CurrentCompanyId);
     }
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)

@@ -34,6 +34,7 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
     public const string AcmeApproverKey = "demo-acme-approver-key";
     public const string GlobexEmployeeKey = "demo-globex-employee-key";
     public const string GlobexApproverKey = "demo-globex-approver-key";
+    public const string WebhookSecret = "demo-payment-webhook-secret";
 
     public TeamExpenseApiFactory()
         : this(existingDatabasePath: null, disableOutboxWorker: false, configureTestServices: null)
@@ -82,7 +83,8 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
             config.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:DefaultConnection"] = ConnectionString,
-                ["Outbox:PollingIntervalMs"] = "100"
+                ["Outbox:PollingIntervalMs"] = "100",
+                ["Webhook:Secret"] = WebhookSecret
             });
         });
 

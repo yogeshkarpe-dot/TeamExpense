@@ -177,15 +177,9 @@ namespace TeamExpense.Api.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT");
 
-                    b.Property<Guid>("CompanyId")
-                        .HasColumnType("TEXT");
-
                     b.Property<string>("EventId")
                         .IsRequired()
                         .HasMaxLength(128)
-                        .HasColumnType("TEXT");
-
-                    b.Property<Guid>("ExpenseId")
                         .HasColumnType("TEXT");
 
                     b.Property<DateTime>("ProcessedAtUtc")
@@ -193,12 +187,8 @@ namespace TeamExpense.Api.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("CompanyId");
-
                     b.HasIndex("EventId")
                         .IsUnique();
-
-                    b.HasIndex("ExpenseId");
 
                     b.ToTable("PaymentWebhookEvents", (string)null);
                 });
@@ -276,25 +266,6 @@ namespace TeamExpense.Api.Data.Migrations
                         .WithMany()
                         .HasForeignKey("ExpenseId")
                         .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-
-                    b.Navigation("Company");
-
-                    b.Navigation("Expense");
-                });
-
-            modelBuilder.Entity("TeamExpense.Api.Domain.PaymentWebhookEvent", b =>
-                {
-                    b.HasOne("TeamExpense.Api.Domain.Company", "Company")
-                        .WithMany()
-                        .HasForeignKey("CompanyId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.HasOne("TeamExpense.Api.Domain.Expense", "Expense")
-                        .WithMany()
-                        .HasForeignKey("ExpenseId")
-                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
                     b.Navigation("Company");

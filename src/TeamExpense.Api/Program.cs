@@ -15,6 +15,8 @@ builder.Services.Configure<DemoAuthOptions>(
     builder.Configuration.GetSection(DemoAuthOptions.SectionName));
 builder.Services.Configure<OutboxOptions>(
     builder.Configuration.GetSection(OutboxOptions.SectionName));
+builder.Services.Configure<WebhookOptions>(
+    builder.Configuration.GetSection(WebhookOptions.SectionName));
 
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
@@ -34,8 +36,10 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
 builder.Services.AddSingleton<ISystemDbContextFactory, SystemDbContextFactory>();
 builder.Services.AddScoped<DatabaseInitializer>();
 builder.Services.AddScoped<IDuplicateDetector, DuplicateDetector>();
+builder.Services.AddSingleton<MonthlyTotalLockStore>();
 builder.Services.AddScoped<IMonthlyTotalCache, MonthlyTotalCache>();
 builder.Services.AddScoped<IExpenseService, ExpenseService>();
+builder.Services.AddScoped<IPaymentWebhookService, PaymentWebhookService>();
 
 builder.Services.AddScoped<IApprovalNotificationSender, LoggingApprovalNotificationSender>();
 builder.Services.AddScoped<IOutboxProcessor, OutboxProcessor>();

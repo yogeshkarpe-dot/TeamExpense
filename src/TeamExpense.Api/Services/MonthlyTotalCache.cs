@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using TeamExpense.Api.Data;
@@ -5,6 +6,18 @@ using TeamExpense.Api.Domain;
 using TeamExpense.Api.Dtos;
 
 namespace TeamExpense.Api.Services;
+
+/// <summary>
+/// Singleton per-key semaphore store coordinating cache-aside reads and cache invalidations
+/// for a single API instance to prevent stale cache repopulation under concurrent load.
+/// </summary>
+public sealed class MonthlyTotalLockStore
+{
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+
+    public SemaphoreSlim GetLock(string cacheKey) =>
+        _locks.GetOrAdd(cacheKey, static _ => new SemaphoreSlim(1, 1));
+}
 
 public interface IMonthlyTotalCache
 {
@@ -14,24 +27,34 @@ public interface IMonthlyTotalCache
         int month,
         CancellationToken cancellationToken);
 
-    void Invalidate(Guid companyId, DateOnly expenseDate);
+    Task ExecuteWithInvalidationAsync(
+        Guid companyId,
+        DateOnly expenseDate,
+        Func<CancellationToken, Task> mutationAction,
+        CancellationToken cancellationToken);
 }
 
 /// <summary>
-/// Caches per-company monthly totals (non-rejected expenses) in IMemoryCache
-/// and provides deterministic invalidation when expenses in that company-month change.
+/// Cache-aside store for per-company approved monthly expense totals using IMemoryCache
+/// (5-minute absolute expiration) and per-key SemaphoreSlim synchronization.
+/// Assumes single-instance deployment because IMemoryCache and in-process locks are node-local.
 /// </summary>
 public sealed class MonthlyTotalCache : IMonthlyTotalCache
 {
-    private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
+    public static readonly TimeSpan CacheExpiration = TimeSpan.FromMinutes(5);
 
     private readonly IMemoryCache _cache;
     private readonly AppDbContext _db;
+    private readonly MonthlyTotalLockStore _lockStore;
 
-    public MonthlyTotalCache(IMemoryCache cache, AppDbContext db)
+    public MonthlyTotalCache(
+        IMemoryCache cache,
+        AppDbContext db,
+        MonthlyTotalLockStore lockStore)
     {
         _cache = cache;
         _db = db;
+        _lockStore = lockStore;
     }
 
     public static string BuildCacheKey(Guid companyId, int year, int month) =>
@@ -49,34 +72,63 @@ public sealed class MonthlyTotalCache : IMonthlyTotalCache
             return cached;
         }
 
-        var start = new DateOnly(year, month, 1);
-        var end = start.AddMonths(1).AddDays(-1);
+        var keyLock = _lockStore.GetLock(key);
+        await keyLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_cache.TryGetValue(key, out cached) && cached is not null)
+            {
+                return cached;
+            }
 
-        var totalMinorUnits = await _db.Expenses
-            .AsNoTracking()
-            .Where(e =>
-                e.CompanyId == companyId &&
-                e.ExpenseDate >= start &&
-                e.ExpenseDate <= end &&
-                e.Status != ExpenseStatus.Rejected)
-            .SumAsync(e => (long?)e.AmountMinorUnits, cancellationToken) ?? 0L;
+            var start = new DateOnly(year, month, 1);
+            var end = start.AddMonths(1).AddDays(-1);
 
-        var result = new MonthlyTotalResponse(
-            companyId,
-            year,
-            month,
-            totalMinorUnits,
-            totalMinorUnits / 100m,
-            "USD",
-            DateTime.UtcNow);
+            var totalMinorUnits = await _db.Expenses
+                .AsNoTracking()
+                .Where(e =>
+                    e.CompanyId == companyId &&
+                    e.ExpenseDate >= start &&
+                    e.ExpenseDate <= end &&
+                    e.Status == ExpenseStatus.Approved)
+                .SumAsync(e => (long?)e.AmountMinorUnits, cancellationToken) ?? 0L;
 
-        _cache.Set(key, result, CacheDuration);
-        return result;
+            var result = new MonthlyTotalResponse(
+                companyId,
+                year,
+                month,
+                totalMinorUnits,
+                totalMinorUnits / 100m,
+                "USD",
+                DateTime.UtcNow);
+
+            _cache.Set(key, result, CacheExpiration);
+            return result;
+        }
+        finally
+        {
+            keyLock.Release();
+        }
     }
 
-    public void Invalidate(Guid companyId, DateOnly expenseDate) =>
-        Invalidate(_cache, companyId, expenseDate);
+    public async Task ExecuteWithInvalidationAsync(
+        Guid companyId,
+        DateOnly expenseDate,
+        Func<CancellationToken, Task> mutationAction,
+        CancellationToken cancellationToken)
+    {
+        var key = BuildCacheKey(companyId, expenseDate.Year, expenseDate.Month);
+        var keyLock = _lockStore.GetLock(key);
 
-    public static void Invalidate(IMemoryCache cache, Guid companyId, DateOnly expenseDate) =>
-        cache.Remove(BuildCacheKey(companyId, expenseDate.Year, expenseDate.Month));
+        await keyLock.WaitAsync(cancellationToken);
+        try
+        {
+            await mutationAction(cancellationToken);
+            _cache.Remove(key);
+        }
+        finally
+        {
+            keyLock.Release();
+        }
+    }
 }

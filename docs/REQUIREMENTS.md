@@ -59,15 +59,14 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 ## 5. Payment Webhook Idempotency
 
 - **Endpoint:** `POST /webhooks/payment`
-- **Inputs:** `eventId` (required unique string), `expenseId` (required), optional payment status/timestamp.
-- **Authentication:** Verified via a configured `X-Webhook-Secret` header (separate from tenant API keys).
-- **Idempotency:** Persisting `ProcessedWebhookEvent` with a `UNIQUE` index on `EventId` enforces database-level once-only processing.
-- **Behavior:** On first delivery of `eventId` for an `Approved` expense, marks the expense `Paid` (with concurrency protection) and records the `EventId` atomically. Duplicate deliveries of the same `eventId` return `200 OK` (idempotent ack) without mutating the expense or re-processing side effects.
+- **Inputs:** JSON `{ "eventId": "..." }` (trimmed, `1..128` non-whitespace characters).
+- **Authentication:** Verified via a configured `X-Webhook-Secret` header (`Webhook:Secret`, separate from tenant employee API keys).
+- **Idempotency:** `PaymentWebhookEvents` enforces a `UNIQUE` index on `EventId`. Inserts execute atomically via parameterized SQL (`INSERT INTO PaymentWebhookEvents (Id, EventId, ProcessedAtUtc) VALUES (...) ON CONFLICT(EventId) DO NOTHING`).
+- **Behavior:** The persistent `PaymentWebhookEvents` record is the simulated business effect (no expense ID or payment amount is specified by [ASSIGNMENT.md](../ASSIGNMENT.md)). First delivery returns `200 OK` with `processed = true`; repeated or concurrent duplicate deliveries return `200 OK` with `processed = false` and persist exactly one record.
 
 **Acceptance Criteria:**
-- Sending the same `eventId` twice (sequentially or concurrently) processes the payment state transition only once and returns `200 OK` on both (or safe idempotent response) without errors or duplicate side effects.
-- Missing/invalid webhook secret returns `401 Unauthorized`.
-- Unknown `expenseId` returns `404 Not Found`; invalid state transition (e.g., paying a `Rejected` or `Pending` expense) returns `409 Conflict` without leaving a false processed record.
+- Missing/invalid webhook secret (including employee API keys) returns `401 Unauthorized`; blank/invalid `eventId` returns `400 Bad Request`.
+- Sending the same `eventId` sequentially, concurrently, or across application restarts persists exactly one `PaymentWebhookEvent` record (`processed = true` once, `processed = false` thereafter).
 
 ## 6. Persistent Outbox Notification Processing
 
@@ -83,13 +82,16 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 ## 7. Monthly Total per Company (Cached)
 
 - **Endpoint:** `GET /api/expenses/monthly-total?year=YYYY&month=MM` (defaults to current UTC year/month if omitted).
-- **Caching:** Stored in `IMemoryCache` under a company- and month-specific key (`monthly-total:{CompanyId}:{Year:D4}-{Month:D2}`).
-- **Invalidation:** Evicted whenever an expense in that `(CompanyId, Year, Month)` is submitted, approved, rejected, or updated (including payment webhook).
+- **Definition:** Database-side `SUM(AmountMinorUnits)` of **`Approved`** expenses whose `ExpenseDate` falls within the requested calendar month for the authenticated `CompanyId`, converted to decimal for output.
+- **Caching & Synchronization:** Cache-aside using `IMemoryCache` keyed by `monthly-total:{CompanyId}:{Year:D4}-{Month:D2}` with a **5-minute absolute expiration** and per-key `SemaphoreSlim` synchronization (`MonthlyTotalLockStore`) shared across reads and mutations to prevent stale cache repopulation.
+- **Invalidation:** Key is invalidated inside the per-key lock after successful expense submission, approval, and rejection.
+- **Deployment Assumption:** Single-instance API deployment (`IMemoryCache` and in-process `SemaphoreSlim` are local to one process).
 
 **Acceptance Criteria:**
-- Subsequent reads for the same company and month serve from `IMemoryCache` without recomputing from SQLite.
+- Monthly total includes only `Approved` expenses in the requested `(CompanyId, Year, Month)` calendar window.
+- Subsequent reads for the same company and month serve from `IMemoryCache` without recomputing from SQLite until invalidated or 5-minute expiration elapses.
 - Company A and Company B never share cache entries.
-- Submitting, approving, rejecting, or paying an expense updates/invalidates the corresponding company-month total so the next read reflects the new total.
+- Submitting, approving, or rejecting an expense invalidates the corresponding company-month total, and concurrent reads + mutations cannot repopulate stale values.
 
 ## 8. Error Handling, OpenAPI & Documentation
 
@@ -114,9 +116,9 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 ## Assumptions
 
 1. **Money & Currency:** Single currency (`USD`, 2 decimal places) stored as `long AmountMinorUnits` (cents). Input accepts decimal amount (rounded/validated to 2 decimal places) or minor units; API responses return both `amountMinorUnits` and formatted decimal `amount` for clarity.
-2. **Monthly Total Status Scope:** Monthly total sums all non-`Rejected` expenses (`Pending`, `Approved`, `Paid`) for `(CompanyId, Year, Month)` based on `ExpenseDate`. Invalidation occurs on Submit, Approve, Reject, and Payment so any change updates the cached total immediately.
+2. **Monthly Total Status Scope:** Monthly total sums `Approved` expenses for `(CompanyId, Year, Month)` based on `ExpenseDate`. Cache invalidation runs on Submit, Approve, and Reject under per-key in-process synchronization (single-instance deployment assumption).
 3. **Self-Approval Error Code:** Missing `Approver` permission and self-approval/self-rejection both return `403 Forbidden` (`ProblemDetails`), while invalid state transitions and concurrency conflicts return `409 Conflict`.
 4. **Duplicate Check Threshold:** Text similarity uses token-based Jaccard similarity (`|A ∩ B| / |A ∪ B|`) after normalizing case, punctuation, and whitespace, with a default threshold of `0.60`.
-5. **Webhook Caller:** `POST /webhooks/payment` is called by an external payment provider without a tenant API key; it authenticates via `X-Webhook-Secret` and resolves the target `Expense` by `ExpenseId` (bypassing user tenant filters after secret validation).
+5. **Webhook Caller & Effect:** `POST /webhooks/payment` is called by an external payment provider without a tenant API key; it authenticates via `X-Webhook-Secret` (`Webhook:Secret`) and persists `PaymentWebhookEvents` (`EventId` unique constraint) as the simulated idempotent business effect.
 6. **Outbox Delivery:** Logging a structured message via `ILogger` satisfies notification delivery per `ASSIGNMENT.md`.
 

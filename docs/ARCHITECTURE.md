@@ -43,10 +43,10 @@ TeamExpense/
 | 5 | Integer minor units for money | `long AmountMinorUnits` (e.g., `$12.34` = `1234`) | Exact arithmetic with zero floating-point rounding drift |
 | 6 | DB-side filtering, paging & indexes | `AsNoTracking()`, SQL `WHERE`/`ORDER BY`/`LIMIT`/`OFFSET`, composite indexes on `(CompanyId, ExpenseDate, Id)` and `(CompanyId, Status, ExpenseDate, Id)` | Fast execution at 100,000+ rows without loading entities into memory |
 | 7 | Optimistic concurrency token | `Expense.Status` (and `ConcurrencyToken`) configured with `.IsConcurrencyToken()` | Prevents double-approval / concurrent state corruption in SQLite and triggers `DbUpdateConcurrencyException` → `409 Conflict` |
-| 8 | DB-enforced webhook idempotency | `PaymentWebhookEvents` table with `UNIQUE` index on `EventId`, inserted inside the same transaction as marking the expense `Paid` | Guarantees once-only processing even under concurrent duplicate webhook deliveries |
+| 8 | DB-enforced webhook idempotency | `PaymentWebhookEvents` table with `UNIQUE` index on `EventId`, inserted via atomic `INSERT ... ON CONFLICT(EventId) DO NOTHING` | Guarantees once-only processing (`processed=true` once, `processed=false` on replay) even under concurrent deliveries |
 | 9 | Transactional outbox | Approval updates `Expense.Status` and inserts `OutboxMessage` in one `SaveChangesAsync()` transaction | Eliminates dual-write loss if the app crashes right after approving |
 | 10 | `BackgroundService` outbox processor | Single-instance worker (`OutboxProcessorHostedService`) uses `IServiceScopeFactory` and `ISystemDbContextFactory` (`.IgnoreQueryFilters()`), polls bounded batches, logs notification with `OutboxMessage.Id`, marks `ProcessedAtUtc` only after success, and retries failures with bounded exponential backoff | Persistent **at-least-once** notification delivery without an external broker |
-| 11 | Company-specific monthly total cache | `IMemoryCache` keyed by `monthly-total:{CompanyId}:{Year:D4}-{Month:D2}`, explicitly evicted on expense create/approve/reject/pay | Tenant-safe read caching with deterministic invalidation |
+| 11 | Company-specific monthly total cache | `IMemoryCache` cache-aside (`monthly-total:{CompanyId}:{Year:D4}-{Month:D2}`, 5-min absolute expiration) summing `Approved` expenses via SQL `SUM(AmountMinorUnits)`, coordinated by `MonthlyTotalLockStore` per-key `SemaphoreSlim` across reads and mutations | Tenant-safe read caching with stale-repopulation prevention under single-instance deployment |
 | 12 | Jaccard similarity duplicate warning | Tokenizes description (lowercase alphanumeric words), computes `|A ∩ B| / |A ∪ B|` against candidate expenses (same user, same amount, `ExpenseDate` within ±3 days) | Fast, deterministic, explainable, requires no external NLP dependencies |
 | 13 | Real relational SQLite integration tests | `WebApplicationFactory<Program>` wired to a real temp-file SQLite database (with migrations/schema created) | Exercises real SQLite constraints, unique indexes, concurrency tokens, and query filters |
 
@@ -78,18 +78,19 @@ Indexes on Expense:
 
 OutboxMessage
 - Id (Guid, PK)
-- CompanyId (string, required)
+- CompanyId (Guid, required)
 - ExpenseId (Guid, required)
 - EventType (string, e.g. "ExpenseApproved")
 - PayloadJson (string, required)
 - CreatedAtUtc (DateTime, required)
 - ProcessedAtUtc (DateTime?, indexed)
+- NextAttemptAtUtc (DateTime?)
 - Attempts (int)
 - LastError (string?)
 
-ProcessedWebhookEvent
-- EventId (string, PK / Unique)
-- ExpenseId (Guid, required)
+PaymentWebhookEvent
+- Id (Guid, PK)
+- EventId (string, max 128, UNIQUE index)
 - ProcessedAtUtc (DateTime, required)
 ```
 
@@ -112,15 +113,16 @@ ProcessedWebhookEvent
 - Failed dispatches increment `Attempts`, store `LastError`, and schedule `NextAttemptAtUtc` with bounded exponential backoff up to `MaxAttempts`.
 
 ### Payment Webhook Idempotency
-1. Caller sends `POST /webhooks/payment` with `X-Webhook-Secret`, `eventId`, `expenseId`.
-2. Controller/endpoint validates `X-Webhook-Secret` (`401` on mismatch).
-3. Inside a DB transaction:
-   - Check `ProcessedWebhookEvents` for `EventId`; if present, return `200 OK` (already processed).
-   - Load `Expense` via `IgnoreQueryFilters()` (because webhook is system-authenticated, not tenant-user-authenticated). If missing → `404`.
-   - If `Status != Approved` (and not already `Paid` by this event), return `409 Conflict`.
-   - Update `Status = Paid`, `PaidAtUtc`, new `ConcurrencyToken`, and insert `ProcessedWebhookEvent(EventId, ExpenseId, UtcNow)`.
-   - Commit `SaveChangesAsync()`. If a concurrent request hit the `UNIQUE` constraint on `EventId`, catch the SQLite unique-constraint `DbUpdateException`, verify `EventId` exists, and return `200 OK` idempotently.
-   - Evict `IMemoryCache` for the expense's `(CompanyId, ExpenseDate.Year, ExpenseDate.Month)`.
+1. Caller sends `POST /webhooks/payment` with `X-Webhook-Secret` and JSON `{ "eventId": "..." }`.
+2. `PaymentWebhookService` validates `X-Webhook-Secret` using constant-time comparison (`401` on mismatch/unconfigured) and validates `eventId` (`400` if blank/invalid).
+3. Executes parameterized SQLite `INSERT INTO PaymentWebhookEvents (Id, EventId, ProcessedAtUtc) VALUES (...) ON CONFLICT(EventId) DO NOTHING;`.
+4. If `1` row inserted, returns `200 OK` with `{ eventId, processed: true, processedAtUtc }`.
+5. If `0` rows inserted (duplicate or concurrent replay), reads existing row and returns `200 OK` with `{ eventId, processed: false, processedAtUtc }`.
+
+### Monthly Total Cache Synchronization & Single-Instance Assumption
+- `MonthlyTotalCache` uses `IMemoryCache` (5-minute absolute expiration) and `MonthlyTotalLockStore` (a host-singleton `ConcurrentDictionary<string, SemaphoreSlim>`).
+- Cache misses and DB mutations (`Create`, `Approve`, `Reject`) acquire the same `(CompanyId, Year, Month)` semaphore so a reader cannot compute pre-mutation totals and write stale data after a concurrent mutation commits and invalidates the key.
+- **Limitation / Assumption:** Because `IMemoryCache` and `SemaphoreSlim` live in-process, this synchronization assumes a single API server instance. Multi-instance horizontal scaling would require a distributed cache (e.g., Redis) and distributed invalidation/locking.
 
 ### Error Handling (`IExceptionHandler` + `ProblemDetails`)
 - Typed domain exceptions (`NotFoundException` → `404`, `ConflictException` → `409`, `ValidationException` → `400`) and `DbUpdateConcurrencyException` (`409`) are converted into RFC 7807 `ProblemDetails` responses with no leaked stack traces in production.

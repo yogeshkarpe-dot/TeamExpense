@@ -125,9 +125,11 @@ public sealed class ExpenseService : IExpenseService
         };
 
         _db.Expenses.Add(expense);
-        await _db.SaveChangesAsync(cancellationToken);
-
-        _monthlyTotalCache.Invalidate(companyId, expenseDate);
+        await _monthlyTotalCache.ExecuteWithInvalidationAsync(
+            companyId,
+            expenseDate,
+            ct => _db.SaveChangesAsync(ct),
+            cancellationToken);
 
         return new CreateExpenseResponse(MapToResponse(expense), warnings);
     }
@@ -295,7 +297,11 @@ public sealed class ExpenseService : IExpenseService
 
         try
         {
-            await _db.SaveChangesAsync(cancellationToken);
+            await _monthlyTotalCache.ExecuteWithInvalidationAsync(
+                expense.CompanyId,
+                expense.ExpenseDate,
+                ct => _db.SaveChangesAsync(ct),
+                cancellationToken);
         }
         catch (DbUpdateConcurrencyException ex)
         {
@@ -303,8 +309,6 @@ public sealed class ExpenseService : IExpenseService
                 "The expense was modified concurrently by another request. Please refresh and retry.",
                 ex);
         }
-
-        _monthlyTotalCache.Invalidate(expense.CompanyId, expense.ExpenseDate);
 
         return MapToResponse(expense);
     }
