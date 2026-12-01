@@ -1,0 +1,85 @@
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Scalar.AspNetCore;
+using TeamExpense.Api.Auth;
+using TeamExpense.Api.Data;
+using TeamExpense.Api.Exceptions;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.Configure<DemoAuthOptions>(
+    builder.Configuration.GetSection(DemoAuthOptions.SectionName));
+
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
+builder.Services.AddSingleton<SqlitePragmaInterceptor>();
+
+builder.Services.AddDbContext<AppDbContext>((sp, options) =>
+{
+    var configuration = sp.GetRequiredService<IConfiguration>();
+    var connectionString = configuration.GetConnectionString("DefaultConnection")
+        ?? "Data Source=teamexpense.db";
+
+    options.UseSqlite(connectionString);
+    options.AddInterceptors(sp.GetRequiredService<SqlitePragmaInterceptor>());
+}, optionsLifetime: ServiceLifetime.Singleton);
+
+builder.Services.AddSingleton<ISystemDbContextFactory, SystemDbContextFactory>();
+builder.Services.AddScoped<DatabaseInitializer>();
+
+builder.Services
+    .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
+    .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(
+        ApiKeyAuthenticationHandler.SchemeName,
+        _ => { });
+
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy(ApiKeyAuthenticationHandler.ApproverPermission, policy =>
+        policy.RequireAuthenticatedUser()
+              .RequireClaim(HttpTenantContext.PermissionClaimType, ApiKeyAuthenticationHandler.ApproverPermission));
+});
+
+builder.Services.AddControllers();
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+builder.Services.AddOpenApi();
+
+var app = builder.Build();
+
+using (var scope = app.Services.CreateScope())
+{
+    var initializer = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
+    await initializer.InitializeAsync();
+
+    var demoAuth = scope.ServiceProvider.GetRequiredService<IOptions<DemoAuthOptions>>().Value;
+    if (demoAuth.Enabled)
+    {
+        app.Logger.LogWarning(
+            "Demo API-key authentication is ENABLED with {KeyCount} configured local demo credentials. Do not use DemoAuth in production.",
+            demoAuth.ApiKeys.Count);
+    }
+}
+
+app.UseExceptionHandler();
+app.UseStatusCodePages();
+
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+    app.MapScalarApiReference();
+}
+else
+{
+    app.UseHttpsRedirection();
+}
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapControllers();
+
+app.Run();
+
+public partial class Program;
