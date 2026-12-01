@@ -1,0 +1,72 @@
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using TeamExpense.Api.Domain;
+using TeamExpense.Api.Dtos;
+using TeamExpense.Api.Services;
+
+namespace TeamExpense.Api.Controllers;
+
+[ApiController]
+[Authorize]
+[Route("api/expenses")]
+public sealed class ExpensesController : ControllerBase
+{
+    private readonly IExpenseService _expenseService;
+
+    public ExpensesController(IExpenseService expenseService)
+    {
+        _expenseService = expenseService;
+    }
+
+    [HttpPost]
+    [ProducesResponseType<CreateExpenseResponse>(StatusCodes.Status201Created)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<CreateExpenseResponse>> CreateAsync(
+        [FromBody] CreateExpenseRequest request,
+        CancellationToken cancellationToken)
+    {
+        var result = await _expenseService.CreateAsync(request, cancellationToken);
+        return CreatedAtAction(
+            actionName: nameof(GetByIdAsync),
+            routeValues: new { id = result.Expense.Id },
+            value: result);
+    }
+
+    [HttpGet("{id:guid}")]
+    [ActionName(nameof(GetByIdAsync))]
+    [ProducesResponseType<ExpenseResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<ExpenseResponse>> GetByIdAsync(
+        Guid id,
+        CancellationToken cancellationToken)
+    {
+        var expense = await _expenseService.GetByIdAsync(id, cancellationToken);
+        return Ok(expense);
+    }
+
+    [HttpGet]
+    [ProducesResponseType<PagedResponse<ExpenseResponse>>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<PagedResponse<ExpenseResponse>>> ListAsync(
+        [FromQuery] DateOnly? fromDate,
+        [FromQuery] DateOnly? toDate,
+        [FromQuery] ExpenseStatus? status,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 20,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await _expenseService.ListAsync(
+            fromDate,
+            toDate,
+            status,
+            page,
+            pageSize,
+            cancellationToken);
+
+        return Ok(result);
+    }
+}
+

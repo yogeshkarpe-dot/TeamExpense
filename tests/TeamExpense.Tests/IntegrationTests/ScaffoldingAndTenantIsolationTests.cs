@@ -37,8 +37,8 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
         }
 
         await using var db = _factory.CreateSystemDbContext();
-        var companies = await db.Companies.AsNoTracking().ToListAsync();
-        var users = await db.Users.AsNoTracking().ToListAsync();
+        var companies = await db.Companies.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+        var users = await db.Users.IgnoreQueryFilters().AsNoTracking().ToListAsync();
 
         Assert.Equal(2, companies.Count);
         Assert.Equal(4, users.Count);
@@ -174,7 +174,9 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
     public async Task TenantWriteValidation_BlocksCrossTenantWriteWith403ProblemDetails()
     {
         await using var sysDbBefore = _factory.CreateSystemDbContext();
-        var countBefore = await sysDbBefore.Expenses.CountAsync(e => e.CompanyId == DemoSeedIds.GlobexCompanyId);
+        var countBefore = await sysDbBefore.Expenses
+            .IgnoreQueryFilters()
+            .CountAsync(e => e.CompanyId == DemoSeedIds.GlobexCompanyId);
 
         using var acmeClient = _factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
         var response = await acmeClient.PostAsJsonAsync(
@@ -187,7 +189,9 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
         Assert.Equal(403, problem.Status);
 
         await using var sysDbAfter = _factory.CreateSystemDbContext();
-        var countAfter = await sysDbAfter.Expenses.CountAsync(e => e.CompanyId == DemoSeedIds.GlobexCompanyId);
+        var countAfter = await sysDbAfter.Expenses
+            .IgnoreQueryFilters()
+            .CountAsync(e => e.CompanyId == DemoSeedIds.GlobexCompanyId);
         Assert.Equal(countBefore, countAfter);
     }
 

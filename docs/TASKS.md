@@ -18,10 +18,10 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 - **Verify:** `dotnet build` and `dotnet test` pass against isolated real SQLite databases; unauthenticated requests return `401`.
 
 ## Milestone 3: Expense Submission, Duplicate Check & 100k-Scale Listing (~45 min)
-- [ ] Implement `DuplicateDetector` using normalized token-set Jaccard similarity (same company + same user + same `AmountMinorUnits` + `ExpenseDate` within ±3 days).
-- [ ] Implement `POST /api/expenses` (`CreateExpenseRequest`, validation, minor-unit conversion, duplicate warning response, cache invalidation).
-- [ ] Implement `GET /api/expenses` with database-side filters (`fromDate`, `toDate`, `status`), `AsNoTracking()`, sorting (`ExpenseDate DESC, Id DESC`), and pagination (`page`, `pageSize`).
-- **Verify:** Create, duplicate warning, and filtered/paged listing work via Scalar/HTTP tests.
+- [x] Implement `DuplicateDetector` using normalized unique-token Jaccard similarity (`>= 0.60`) after indexed DB filtering (`CompanyId`, `SubmittedByUserId`, `AmountMinorUnits`, `ExpenseDate` within ±3 days).
+- [x] Implement `POST /api/expenses` (`CreateExpenseRequest`, minor-unit conversion, DTOs, `201 Created` + `Location`, duplicate warning response) and `GET /api/expenses/{id}`.
+- [x] Implement `GET /api/expenses` with database-side inclusive date/status filters (`fromDate`, `toDate`, `status`), `AsNoTracking()`, SQL projection, deterministic sorting (`ExpenseDate DESC, Id DESC`), and pagination (`page`, `pageSize` max `100`).
+- **Verify:** Unit and real-SQLite integration tests (including 100k-row composite index query plan & timing check) pass.
 
 ## Milestone 4: Approve/Reject, Concurrency, Outbox & Monthly Total Cache (~60 min)
 - [ ] Implement `MonthlyTotalCache` (`IMemoryCache` keyed by `CompanyId` + `Year` + `Month`, invalidation on create/approve/reject/pay) and `GET /api/expenses/monthly-total`.

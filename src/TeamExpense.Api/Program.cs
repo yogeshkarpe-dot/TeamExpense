@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -5,6 +6,7 @@ using Scalar.AspNetCore;
 using TeamExpense.Api.Auth;
 using TeamExpense.Api.Data;
 using TeamExpense.Api.Exceptions;
+using TeamExpense.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -27,6 +29,8 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
 
 builder.Services.AddSingleton<ISystemDbContextFactory, SystemDbContextFactory>();
 builder.Services.AddScoped<DatabaseInitializer>();
+builder.Services.AddScoped<IDuplicateDetector, DuplicateDetector>();
+builder.Services.AddScoped<IExpenseService, ExpenseService>();
 
 builder.Services
     .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
@@ -41,7 +45,12 @@ builder.Services.AddAuthorization(options =>
               .RequireClaim(HttpTenantContext.PermissionClaimType, ApiKeyAuthenticationHandler.ApproverPermission));
 });
 
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+    {
+        options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+    });
+
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 builder.Services.AddOpenApi();

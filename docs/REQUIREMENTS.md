@@ -20,7 +20,7 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 - **Endpoint:** `POST /api/expenses`
 - **Inputs:** Amount (positive decimal or minor units validated > 0 and converted/persisted as `long AmountMinorUnits`), `ExpenseDate` (`DateOnly` or UTC date), `Description` (required, bounded length), `Category` (required, bounded length).
 - **Server-Assigned Fields:** `Id`, `CompanyId`, `SubmittedByUserId`, `Status = Pending`, `CreatedAtUtc`, `UpdatedAtUtc`, concurrency token.
-- **Duplicate Warning:** Before or during submission, check for potential duplicates for the **same company and same user**, **exact same `AmountMinorUnits`**, **`ExpenseDate` within ±3 days**, and **similar description** (Jaccard similarity over normalized word tokens ≥ configured threshold, default `0.5`). Return warnings in the response without blocking submission.
+- **Duplicate Warning:** Before or during submission, check for potential duplicates for the **same company and same user**, **exact same `AmountMinorUnits`**, **`ExpenseDate` within ±3 days**, and **similar description** (Jaccard similarity over normalized word tokens ≥ configured threshold, default `0.60`). Return warnings in the response without blocking submission.
 
 **Acceptance Criteria:**
 - Valid submission returns `201 Created` with the created expense and a `duplicateWarnings` list (empty when none match).
@@ -115,7 +115,7 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 1. **Money & Currency:** Single currency (`USD`, 2 decimal places) stored as `long AmountMinorUnits` (cents). Input accepts decimal amount (rounded/validated to 2 decimal places) or minor units; API responses return both `amountMinorUnits` and formatted decimal `amount` for clarity.
 2. **Monthly Total Status Scope:** Monthly total sums all non-`Rejected` expenses (`Pending`, `Approved`, `Paid`) for `(CompanyId, Year, Month)` based on `ExpenseDate`. Invalidation occurs on Submit, Approve, Reject, and Payment so any change updates the cached total immediately.
 3. **Self-Approval Error Code:** Self-approval/self-rejection returns `403 Forbidden` or `409 Conflict` (`ProblemDetails`)—we standardize on `400 Bad Request` or `409 Conflict`? Let's standardize on `409 Conflict` (business rule violation on the resource state/actor) or `403 Forbidden` (actor forbidden from approving own expense). Standardizing on `400 Bad Request` / `409 Conflict` with a clear `ProblemDetails` `detail` distinguishes business rule failures from missing `Approver` role (`403`). We will use `409 Conflict` for business rule violations (self-approval, already approved/rejected, concurrency conflict) and `403 Forbidden` for missing `Approver` permission.
-4. **Duplicate Check Threshold:** Text similarity uses token-based Jaccard similarity (`|A ∩ B| / |A ∪ B|`) after lowercasing and splitting on non-alphanumeric characters, with a default threshold of `0.5`.
+4. **Duplicate Check Threshold:** Text similarity uses token-based Jaccard similarity (`|A ∩ B| / |A ∪ B|`) after normalizing case, punctuation, and whitespace, with a default threshold of `0.60`.
 5. **Webhook Caller:** `POST /webhooks/payment` is called by an external payment provider without a tenant API key; it authenticates via `X-Webhook-Secret` and resolves the target `Expense` by `ExpenseId` (bypassing user tenant filters after secret validation).
 6. **Outbox Delivery:** Logging a structured message via `ILogger` satisfies notification delivery per `ASSIGNMENT.md`.
 

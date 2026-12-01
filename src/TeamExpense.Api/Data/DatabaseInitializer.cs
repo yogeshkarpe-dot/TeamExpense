@@ -59,7 +59,9 @@ public sealed class DatabaseInitializer
             }
         };
 
+        // Startup seeding runs outside a tenant HTTP request and inspects all seeded companies/users.
         var existingCompanyIds = await db.Companies
+            .IgnoreQueryFilters()
             .Select(c => c.Id)
             .ToListAsync(cancellationToken);
 
@@ -113,6 +115,7 @@ public sealed class DatabaseInitializer
         };
 
         var existingUserIds = await db.Users
+            .IgnoreQueryFilters()
             .Select(u => u.Id)
             .ToListAsync(cancellationToken);
 

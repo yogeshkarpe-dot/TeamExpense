@@ -31,7 +31,10 @@ public sealed class AppDbContext : DbContext
         new(options);
 
     // Fails closed if evaluated during a normal request without an authenticated tenant.
-    private Guid CurrentCompanyId => _isSystemContext ? Guid.Empty : _tenantContext!.CompanyId;
+    // Privileged system queries must explicitly call IgnoreQueryFilters() with justification.
+    private Guid CurrentCompanyId => _isSystemContext
+        ? throw new InvalidOperationException("Privileged system queries must explicitly call IgnoreQueryFilters().")
+        : _tenantContext!.CompanyId;
 
     public DbSet<Company> Companies => Set<Company>();
     public DbSet<User> Users => Set<User>();
@@ -44,11 +47,11 @@ public sealed class AppDbContext : DbContext
         base.OnModelCreating(modelBuilder);
         modelBuilder.ApplyConfigurationsFromAssembly(typeof(AppDbContext).Assembly);
 
-        modelBuilder.Entity<Company>().HasQueryFilter(c => _isSystemContext || c.Id == CurrentCompanyId);
-        modelBuilder.Entity<User>().HasQueryFilter(u => _isSystemContext || u.CompanyId == CurrentCompanyId);
-        modelBuilder.Entity<Expense>().HasQueryFilter(e => _isSystemContext || e.CompanyId == CurrentCompanyId);
-        modelBuilder.Entity<OutboxMessage>().HasQueryFilter(m => _isSystemContext || m.CompanyId == CurrentCompanyId);
-        modelBuilder.Entity<PaymentWebhookEvent>().HasQueryFilter(w => _isSystemContext || w.CompanyId == CurrentCompanyId);
+        modelBuilder.Entity<Company>().HasQueryFilter(c => c.Id == CurrentCompanyId);
+        modelBuilder.Entity<User>().HasQueryFilter(u => u.CompanyId == CurrentCompanyId);
+        modelBuilder.Entity<Expense>().HasQueryFilter(e => e.CompanyId == CurrentCompanyId);
+        modelBuilder.Entity<OutboxMessage>().HasQueryFilter(m => m.CompanyId == CurrentCompanyId);
+        modelBuilder.Entity<PaymentWebhookEvent>().HasQueryFilter(w => w.CompanyId == CurrentCompanyId);
     }
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
