@@ -130,7 +130,7 @@ Signed 1-Hour HS256 JWT                                    ▼
 | `POST` | `/api/expenses/{id}/approve` | `Approver` | Approve `Pending` expense + transactional `OutboxMessage` |
 | `POST` | `/api/expenses/{id}/reject` | `Approver` | Reject `Pending` expense with optional reason |
 | `GET` | `/api/expenses/monthly-total` | Authenticated | Cached monthly total (`Approved`) per `(CompanyId, Year, Month)` |
-| `POST` | `/api/expenses/suggest-category` | Authenticated | Bonus: resilient category suggestion with timeout/fallback |
+| `POST` | `/api/expenses/suggest-category` | Authenticated (Rate limited) | Optional Google Gemini category suggestion (`Travel`..`Other`) with HTTP `200` fallback |
 | `POST` | `/webhooks/payment` | `X-Webhook-Secret` | Idempotent payment webhook (`processed: true` once) |
 
 ---
@@ -177,6 +177,78 @@ Open `http://localhost:5008/swagger` when running in `Development`.
    - Switch **Authorize -> Bearer** to Nora's JWT (`CompanyAdmin` + `Approver`) and call `POST /api/expenses/{id}/approve`.
 6. **Test the Payment Webhook:**
    Click **Authorize**, enter `demo-payment-webhook-secret` under **`PaymentWebhook`** (`X-Webhook-Secret`), and invoke `POST /webhooks/payment` with `{ "eventId": "evt-swagger-1" }`.
+7. **Test Optional AI Category Suggestion:**
+   While authorized via **`Bearer`** or **`DemoApiKey`**, invoke `POST /api/expenses/suggest-category`:
+   ```json
+   {
+     "description": "Taxi to client office"
+   }
+   ```
+   - With `Gemini:Enabled = true` and `Gemini:ApiKey` configured: returns `200 OK` `{ "suggestedCategory": "Travel", "source": "Gemini", "isFallback": false }`.
+   - When disabled or without an API key: uses `MockCategorySuggestionProvider` and returns `200 OK` `{ "suggestedCategory": "Travel", "source": "Mock", "isFallback": false }`.
+   - When Gemini fails, times out, or returns invalid output: returns safe `200 OK` `{ "suggestedCategory": "Other", "source": "Fallback", "isFallback": true, "message": "AI categorization is temporarily unavailable." }`.
+
+---
+
+## Optional AI Expense Category Suggestion (Dual Gemini + Mock Modes)
+
+> **Optional Bonus Feature:** The core Team Expense assignment (tenant isolation, expense workflows, outbox notifications, webhook idempotency, monthly total caching, duplicate checks, and onboarding) works 100% independently without any Gemini API key or external AI service.
+
+### Dual Provider Architecture & Automatic Selection
+- **[GeminiOptions.cs](src/TeamExpense.Api/Services/GeminiOptions.cs):** Strongly typed `Gemini` configuration (`Enabled`, `ApiKey`, `Model` defaulting to `gemini-3.1-flash-lite`, `BaseUrl`, `TimeoutSeconds` defaulting to `5`).
+- **[GeminiCategorySuggestionProvider.cs](src/TeamExpense.Api/Services/GeminiCategorySuggestionProvider.cs):** Keyed `Gemini` provider using a typed `HttpClient` registered via `IHttpClientFactory` to call Google Gemini's `generateContent` REST endpoint with `x-goog-api-key`.
+- **[MockCategorySuggestionProvider.cs](src/TeamExpense.Api/Services/MockCategorySuggestionProvider.cs):** Keyed `Mock` offline provider using deterministic normalized keyword matching over `DuplicateDetector.Tokenize`.
+- **[CategorySuggestionService.cs](src/TeamExpense.Api/Services/CategorySuggestionService.cs):**
+  - Selects **`GeminiCategorySuggestionProvider`** (`source: "Gemini"`, `isFallback: false`) when `Gemini:Enabled == true` and `Gemini:ApiKey` is configured.
+  - Selects **`MockCategorySuggestionProvider`** (`source: "Mock"`, `isFallback: false`) when `Gemini:Enabled == false` OR `Gemini:ApiKey` is missing/blank.
+  - Returns safe **`Fallback`** (`suggestedCategory: "Other"`, `source: "Fallback"`, `isFallback: true`, `message: "AI categorization is temporarily unavailable."`) when Gemini fails, times out, blocks the prompt, or returns invalid/unsupported output.
+
+### Execution Modes Summary
+| Configuration State | Selected Provider | `source` | `isFallback` | External Call? |
+|---|---|---|---|---|
+| `Gemini:Enabled = true` + valid `Gemini:ApiKey` (success) | `GeminiCategorySuggestionProvider` | `"Gemini"` | `false` | Yes (5s timeout) |
+| `Gemini:Enabled = false` OR `Gemini:ApiKey` missing/empty | `MockCategorySuggestionProvider` | `"Mock"` | `false` | No (offline keywords) |
+| `Gemini` active, but HTTP error / timeout / invalid response | Safe Fallback handler | `"Fallback"` | `true` | Attempted / aborted |
+
+### Supported Categories & Structured Output Strategy
+- Supported categories defined in [ExpenseCategories.cs](src/TeamExpense.Api/Domain/ExpenseCategories.cs): `Travel`, `Lodging`, `Meals`, `Software`, `Supplies`, and `Other`.
+- Gemini requests set `generationConfig.responseMimeType = "application/json"` and `generationConfig.responseSchema` with `"enum": ["Travel", "Lodging", "Meals", "Software", "Supplies", "Other"]` plus `systemInstruction` and `<<<DESCRIPTION>>>` delimiters treating expense descriptions strictly as untrusted data.
+- `CategorySuggestionService` independently re-validates returned values against `ExpenseCategories.TryNormalize` so malformed JSON, missing fields, unsupported categories, blocked candidates (`promptFeedback.blockReason` / non-`STOP` `finishReason`), HTTP `400/401/403/429/500/503`, timeouts, and network failures safely return `"Fallback"` without failing requests or performing retry storms.
+
+### Behavior Without an API Key
+- In [appsettings.json](src/TeamExpense.Api/appsettings.json), `Gemini:Enabled` is `false` and `Gemini:ApiKey` is empty; in [appsettings.Development.json](src/TeamExpense.Api/appsettings.Development.json), `Gemini:ApiKey` is intentionally omitted.
+- When disabled or unconfigured, the API starts normally, makes **zero outbound HTTP calls** to Google, and `POST /api/expenses/suggest-category` routes cleanly to `MockCategorySuggestionProvider` (`source: "Mock"`) while normal expense submission (`POST /api/expenses`) remains completely unaffected.
+
+### Rate Limiting & Quota Protection
+- Protected by `[Authorize]` and `UseAuthorization()` **before** `UseRateLimiter()`, so unauthenticated requests return `401` immediately without consuming AI quota.
+- Combines configurable **per-user** (`CategorySuggestionPerUserPermitLimit = 10` per `60s`) and **global** (`CategorySuggestionGlobalPermitLimit = 30` per `60s`) fixed-window rate limits returning RFC 7807 `429 Too Many Requests` (`ProblemDetails`) to safeguard free-tier quota across all users/tenants.
+
+### Data Privacy & Security Considerations
+- **Data Minimization:** Sends *only* the normalized expense `description` text to Gemini—never user IDs, company IDs, amounts, dates, email addresses, JWTs, or database records.
+- **Secret Hygiene:** Sent strictly via `x-goog-api-key` header (never query strings), never logged, never returned in HTTP responses, and never committed to source control.
+- **Read-Only Side Effects:** `POST /api/expenses/suggest-category` never creates or modifies expenses.
+
+### Google AI Studio Free-Tier Limitations
+- **Quota & Throughput Caps:** Free-tier keys enforce strict per-minute (RPM), token (TPM), and daily (RPD) quotas that are shared across requests to the project, which can trigger HTTP `429` or `503` responses (handled via immediate fallback with no retry storms).
+- **Model Availability:** Default model `gemini-3.1-flash-lite` is configurable (`Gemini:Model`) because specific preview/model IDs depend on the Google AI Studio project's region and tier; non-existent model IDs return HTTP `404`/`400` and safely fall back to `"Other"`.
+- **Timeout Sensitivity & Single-Instance Rate Limits:** Free-tier latency spikes exceeding `TimeoutSeconds` (`5s` default) drop cleanly to `Fallback`, and rate-limit counters live in-process (`FixedWindowRateLimiter`).
+
+### Google AI Studio Setup & Manual Testing (Free Tier)
+1. Create a free-tier API key in **Google AI Studio** (do not commit the key or store it in `appsettings*.json`).
+2. Verify whether your project has access to `gemini-3.1-flash-lite` (free-tier availability, RPM/RPD limits, and model IDs vary by account/region; override `"Gemini:Model"` if needed).
+3. Configure the key locally using User Secrets or an environment variable:
+   ```powershell
+   dotnet user-secrets set "Gemini:ApiKey" "YOUR_GOOGLE_AI_STUDIO_KEY" --project src/TeamExpense.Api
+   # Optional overrides:
+   # $env:Gemini__Enabled = "true"
+   # $env:Gemini__Model = "gemini-3.1-flash-lite"
+   ```
+   Or via environment variable:
+   ```powershell
+   $env:Gemini__Enabled = "true"
+   $env:Gemini__ApiKey = "YOUR_GOOGLE_AI_STUDIO_KEY"
+   ```
+4. Start the API (`dotnet run --project src/TeamExpense.Api`) and test either via Swagger UI (`/swagger`) or PowerShell (`$login = ...` then `POST /api/expenses/suggest-category` with `{ "description": "Taxi to client office" }`).
 
 ---
 

@@ -1,88 +1,39 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using TeamExpense.Api.Domain;
 using TeamExpense.Api.Dtos;
 using TeamExpense.Api.Exceptions;
 
 namespace TeamExpense.Api.Services;
 
-public sealed class CategorySuggestionOptions
-{
-    public const string SectionName = "CategorySuggestion";
-
-    public int TimeoutMs { get; set; } = 500;
-}
-
-public interface ICategoryModel
-{
-    Task<string?> PredictCategoryAsync(string description, CancellationToken cancellationToken);
-}
-
-/// <summary>
-/// Deterministic local/mock category classifier for zero-cost offline execution.
-/// </summary>
-public sealed class MockKeywordCategoryModel : ICategoryModel
-{
-    private static readonly (string Category, string[] Keywords)[] Rules =
-    [
-        ("Travel", ["flight", "airline", "uber", "lyft", "taxi", "train", "rail", "parking", "mileage", "toll", "transit"]),
-        ("Lodging", ["hotel", "motel", "airbnb", "lodging", "stay", "accommodation", "resort"]),
-        ("Meals", ["lunch", "dinner", "breakfast", "coffee", "cafe", "restaurant", "meal", "catering", "chipotle"]),
-        ("Software", ["software", "license", "subscription", "saas", "github", "jetbrains", "cloud", "hosting", "domain"]),
-        ("Supplies", ["supplies", "paper", "pen", "notebook", "keyboard", "mouse", "monitor", "cable", "stationery"])
-    ];
-
-    public Task<string?> PredictCategoryAsync(string description, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var tokens = DuplicateDetector.Tokenize(description);
-        foreach (var (category, keywords) in Rules)
-        {
-            foreach (var keyword in keywords)
-            {
-                if (tokens.Contains(keyword))
-                {
-                    return Task.FromResult<string?>(category);
-                }
-            }
-        }
-
-        return Task.FromResult<string?>("Other");
-    }
-}
-
-public interface ICategorySuggester
+public interface ICategorySuggestionService
 {
     Task<SuggestCategoryResponse> SuggestAsync(string description, CancellationToken cancellationToken);
 }
 
 /// <summary>
-/// Wraps the category model with a bounded timeout and strict allow-list validation,
-/// falling back to "Other" when the model times out, errors, or returns an invalid category.
+/// Routes category suggestion to Gemini when enabled and configured with an API key,
+/// or to the deterministic local Mock provider otherwise.
+/// Enforces bounded timeouts, preserves incoming cancellation, validates output categories,
+/// and degrades safely to Fallback when Gemini fails or returns invalid output.
 /// </summary>
-public sealed class ResilientCategorySuggester : ICategorySuggester
+public sealed class CategorySuggestionService : ICategorySuggestionService
 {
-    public const string FallbackCategory = "Other";
+    public const string FallbackMessage = "AI categorization is temporarily unavailable.";
 
-    private static readonly HashSet<string> AllowedCategories = new(StringComparer.OrdinalIgnoreCase)
+    private readonly ICategorySuggestionProvider _geminiProvider;
+    private readonly ICategorySuggestionProvider _mockProvider;
+    private readonly IOptionsMonitor<GeminiOptions> _options;
+    private readonly ILogger<CategorySuggestionService> _logger;
+
+    public CategorySuggestionService(
+        [FromKeyedServices(CategorySuggestionSources.Gemini)] ICategorySuggestionProvider geminiProvider,
+        [FromKeyedServices(CategorySuggestionSources.Mock)] ICategorySuggestionProvider mockProvider,
+        IOptionsMonitor<GeminiOptions> options,
+        ILogger<CategorySuggestionService> logger)
     {
-        "Travel",
-        "Lodging",
-        "Meals",
-        "Software",
-        "Supplies",
-        "Other"
-    };
-
-    private readonly ICategoryModel _model;
-    private readonly IOptionsMonitor<CategorySuggestionOptions> _options;
-    private readonly ILogger<ResilientCategorySuggester> _logger;
-
-    public ResilientCategorySuggester(
-        ICategoryModel model,
-        IOptionsMonitor<CategorySuggestionOptions> options,
-        ILogger<ResilientCategorySuggester> logger)
-    {
-        _model = model;
+        _geminiProvider = geminiProvider;
+        _mockProvider = mockProvider;
         _options = options;
         _logger = logger;
     }
@@ -91,60 +42,116 @@ public sealed class ResilientCategorySuggester : ICategorySuggester
         string description,
         CancellationToken cancellationToken)
     {
-        var trimmed = description?.Trim() ?? string.Empty;
-        if (trimmed.Length == 0 || trimmed.Length > 500)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var normalized = description?.Trim() ?? string.Empty;
+        if (normalized.Length == 0 || normalized.Length > 500)
         {
             throw new ValidationException("Description must be between 1 and 500 characters.");
         }
 
-        var timeoutMs = Math.Clamp(_options.CurrentValue.TimeoutMs, 50, 10_000);
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(timeoutMs);
+        var settings = _options.CurrentValue;
+        var useGemini = settings.Enabled && !string.IsNullOrWhiteSpace(settings.ApiKey);
 
+        if (!useGemini)
+        {
+            _logger.LogInformation(
+                "Using Mock category suggestion provider (GeminiEnabled={Enabled}, HasApiKey={HasApiKey}).",
+                settings.Enabled,
+                !string.IsNullOrWhiteSpace(settings.ApiKey));
+
+            return await InvokeProviderAsync(
+                _mockProvider,
+                CategorySuggestionSources.Mock,
+                normalized,
+                timeout: null,
+                cancellationToken);
+        }
+
+        var timeoutSeconds = Math.Clamp(settings.TimeoutSeconds, 1, 60);
+        return await InvokeProviderAsync(
+            _geminiProvider,
+            CategorySuggestionSources.Gemini,
+            normalized,
+            TimeSpan.FromSeconds(timeoutSeconds),
+            cancellationToken);
+    }
+
+    private async Task<SuggestCategoryResponse> InvokeProviderAsync(
+        ICategorySuggestionProvider provider,
+        string sourceName,
+        string normalizedDescription,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        using var timeoutCts = timeout.HasValue
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+
+        if (timeoutCts is not null && timeout.HasValue)
+        {
+            timeoutCts.CancelAfter(timeout.Value);
+        }
+
+        var effectiveToken = timeoutCts?.Token ?? cancellationToken;
+
+        ProviderSuggestionResult result;
         try
         {
-            var rawPrediction = await _model.PredictCategoryAsync(trimmed, timeoutCts.Token);
-            var normalized = rawPrediction?.Trim() ?? string.Empty;
-
-            if (AllowedCategories.TryGetValue(normalized, out var canonicalCategory))
-            {
-                return new SuggestCategoryResponse(canonicalCategory, FallbackUsed: false, FallbackReason: null);
-            }
-
-            _logger.LogWarning(
-                "Category model returned invalid category '{RawCategory}'. Falling back to '{Fallback}'.",
-                rawPrediction,
-                FallbackCategory);
-
-            return new SuggestCategoryResponse(
-                FallbackCategory,
-                FallbackUsed: true,
-                FallbackReason: "Model returned an invalid category; defaulted to 'Other'.");
+            result = await provider.SuggestCategoryAsync(normalizedDescription, effectiveToken);
         }
-        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Never swallow caller-initiated request cancellation.
+            throw;
+        }
+        catch (OperationCanceledException) when (timeoutCts?.IsCancellationRequested == true)
         {
             _logger.LogWarning(
-                "Category suggestion timed out after {TimeoutMs}ms. Falling back to '{Fallback}'.",
-                timeoutMs,
-                FallbackCategory);
-
-            return new SuggestCategoryResponse(
-                FallbackCategory,
-                FallbackUsed: true,
-                FallbackReason: "Category model did not respond in time; defaulted to 'Other'.");
+                "{ProviderSource} category suggestion timed out after {TimeoutSeconds}s. Returning fallback.",
+                sourceName,
+                timeout?.TotalSeconds);
+            return CreateFallbackResponse();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (TimeoutException ex)
+        {
+            _logger.LogWarning(ex, "{ProviderSource} category suggestion timed out. Returning fallback.", sourceName);
+            return CreateFallbackResponse();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Unexpected exception invoking {ProviderSource} category suggestion provider. Returning fallback.", sourceName);
+            return CreateFallbackResponse();
+        }
+
+        if (!result.Succeeded)
         {
             _logger.LogWarning(
-                ex,
-                "Category suggestion model failed. Falling back to '{Fallback}'.",
-                FallbackCategory);
-
-            return new SuggestCategoryResponse(
-                FallbackCategory,
-                FallbackUsed: true,
-                FallbackReason: "Category model was unavailable; defaulted to 'Other'.");
+                "{ProviderSource} category suggestion failed ({FailureReason}). Returning fallback.",
+                sourceName,
+                result.FailureReason ?? "Unknown provider error.");
+            return CreateFallbackResponse();
         }
+
+        if (!ExpenseCategories.TryNormalize(result.RawCategory, out var canonicalCategory))
+        {
+            _logger.LogWarning(
+                "{ProviderSource} category provider returned unsupported category '{RawCategory}'. Returning fallback.",
+                sourceName,
+                result.RawCategory);
+            return CreateFallbackResponse();
+        }
+
+        return new SuggestCategoryResponse(
+            canonicalCategory,
+            sourceName,
+            IsFallback: false);
     }
-}
 
+    private static SuggestCategoryResponse CreateFallbackResponse() =>
+        new(
+            ExpenseCategories.Fallback,
+            CategorySuggestionSources.Fallback,
+            IsFallback: true,
+            Message: FallbackMessage);
+}

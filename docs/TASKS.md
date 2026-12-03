@@ -63,3 +63,9 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 - [x] Update OpenAPI / Swagger UI (`Bearer`, `DemoApiKey`, `PaymentWebhook` schemes and endpoint summaries), restrict demo credentials to Development/Testing, and update documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/REQUIREMENTS.md`).
 - **Verify:** `dotnet test TeamExpense.slnx` passes (`81/81`) covering all onboarding, concurrency, isolation, security, rate-limit, and legacy scenarios.
 
+## Milestone 9: Optional Dual AI Category Suggestion (Gemini + Mock)
+- [x] Create `ExpenseCategories`, `GeminiOptions` (`gemini-3.1-flash-lite`, `TimeoutSeconds = 5`, User Secrets / `Gemini__ApiKey`), `ICategorySuggestionProvider`, `GeminiCategorySuggestionProvider` (typed `HttpClient`, `x-goog-api-key` header, minimal untrusted description payload, structured JSON enum schema), and `MockCategorySuggestionProvider` (deterministic keyword matching).
+- [x] Register keyed `Gemini` and `Mock` providers and implement `CategorySuggestionService` routing automatically (`Gemini` when enabled + key configured, `Mock` otherwise; safe `Fallback` on Gemini failures/timeouts/invalid output without swallowing caller cancellation).
+- [x] Update `POST /api/expenses/suggest-category` response DTO (`suggestedCategory`, `source`, `isFallback`, `message`), configure per-user + global rate limiting (`UseAuthorization()` before `UseRateLimiter()`), and add Swagger/OpenAPI request/response examples + `README.md` documentation.
+- **Verify:** Deterministic integration tests (`Mock`, `Gemini`, `Fallback`, `429` rate limits, OpenAPI) and all assignment tests pass (`111/111`).
+

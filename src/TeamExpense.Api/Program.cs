@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Claims;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
@@ -11,6 +12,7 @@ using TeamExpense.Api.Auth;
 using TeamExpense.Api.Background;
 using TeamExpense.Api.Data;
 using TeamExpense.Api.Domain;
+using TeamExpense.Api.Dtos;
 using TeamExpense.Api.Exceptions;
 using TeamExpense.Api.OpenApi;
 using TeamExpense.Api.Services;
@@ -27,8 +29,8 @@ builder.Services.Configure<OutboxOptions>(
     builder.Configuration.GetSection(OutboxOptions.SectionName));
 builder.Services.Configure<WebhookOptions>(
     builder.Configuration.GetSection(WebhookOptions.SectionName));
-builder.Services.Configure<CategorySuggestionOptions>(
-    builder.Configuration.GetSection(CategorySuggestionOptions.SectionName));
+builder.Services.Configure<GeminiOptions>(
+    builder.Configuration.GetSection(GeminiOptions.SectionName));
 
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
@@ -59,8 +61,18 @@ builder.Services.AddSingleton<MonthlyTotalLockStore>();
 builder.Services.AddScoped<IMonthlyTotalCache, MonthlyTotalCache>();
 builder.Services.AddScoped<IExpenseService, ExpenseService>();
 builder.Services.AddScoped<IPaymentWebhookService, PaymentWebhookService>();
-builder.Services.AddSingleton<ICategoryModel, MockKeywordCategoryModel>();
-builder.Services.AddScoped<ICategorySuggester, ResilientCategorySuggester>();
+builder.Services.AddHttpClient<GeminiCategorySuggestionProvider>(client =>
+{
+    // CategorySuggestionService owns the configurable TimeoutSeconds CTS so incoming caller
+    // cancellation and provider timeouts can be distinguished cleanly without premature abort.
+    client.Timeout = TimeSpan.FromSeconds(100);
+});
+builder.Services.AddKeyedTransient<ICategorySuggestionProvider>(
+    CategorySuggestionSources.Gemini,
+    (sp, _) => sp.GetRequiredService<GeminiCategorySuggestionProvider>());
+builder.Services.AddKeyedSingleton<ICategorySuggestionProvider, MockCategorySuggestionProvider>(
+    CategorySuggestionSources.Mock);
+builder.Services.AddScoped<ICategorySuggestionService, CategorySuggestionService>();
 
 builder.Services.AddScoped<IApprovalNotificationSender, LoggingApprovalNotificationSender>();
 builder.Services.AddScoped<IOutboxProcessor, OutboxProcessor>();
@@ -130,11 +142,35 @@ builder.Services.AddRateLimiter(options =>
             {
                 Status = StatusCodes.Status429TooManyRequests,
                 Title = "Too Many Requests",
-                Detail = "Too many authentication requests. Please retry after a brief wait.",
+                Detail = "Too many requests. Please retry after a brief wait.",
                 Instance = context.HttpContext.Request.Path
             }
         });
     };
+
+    // Shared global quota limiter applied specifically to the AI category suggestion endpoint
+    // after authentication/authorization succeed.
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        if (!HttpMethods.IsPost(httpContext.Request.Method) ||
+            !httpContext.Request.Path.Equals("/api/expenses/suggest-category", StringComparison.OrdinalIgnoreCase) ||
+            httpContext.User.Identity?.IsAuthenticated != true)
+        {
+            return RateLimitPartition.GetNoLimiter("unlimited");
+        }
+
+        var settings = httpContext.RequestServices.GetRequiredService<IOptionsMonitor<RateLimitingSettings>>().CurrentValue;
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: "ai-global",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = Math.Max(1, settings.CategorySuggestionGlobalPermitLimit),
+                Window = TimeSpan.FromSeconds(Math.Max(1, settings.CategorySuggestionWindowSeconds)),
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
 
     options.AddPolicy(RateLimitingPolicies.Registration, httpContext =>
     {
@@ -162,6 +198,27 @@ builder.Services.AddRateLimiter(options =>
             {
                 PermitLimit = Math.Max(1, settings.LoginPermitLimit),
                 Window = TimeSpan.FromSeconds(Math.Max(1, settings.LoginWindowSeconds)),
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+
+    options.AddPolicy(RateLimitingPolicies.CategorySuggestion, httpContext =>
+    {
+        var settings = httpContext.RequestServices.GetRequiredService<IOptionsMonitor<RateLimitingSettings>>().CurrentValue;
+        var companyId = httpContext.User.FindFirstValue(HttpTenantContext.CompanyIdClaimType);
+        var userId = httpContext.User.FindFirstValue(HttpTenantContext.UserIdClaimType);
+        var partition = !string.IsNullOrWhiteSpace(userId)
+            ? $"ai-user:{companyId}:{userId}"
+            : $"ai-ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "local"}";
+
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: partition,
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = Math.Max(1, settings.CategorySuggestionPerUserPermitLimit),
+                Window = TimeSpan.FromSeconds(Math.Max(1, settings.CategorySuggestionWindowSeconds)),
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = 0,
                 AutoReplenishment = true
@@ -243,8 +300,8 @@ else
 }
 
 app.UseAuthentication();
-app.UseRateLimiter();
 app.UseAuthorization();
+app.UseRateLimiter();
 
 app.MapControllers();
 

@@ -20,10 +20,10 @@ TeamExpense/
 │       ├── Background/           # OutboxProcessorHostedService
 │       ├── Controllers/          # CompaniesController, AuthController, ExpensesController, WebhooksController, HealthController
 │       ├── Data/                 # AppDbContext, Entity configurations, Migrations, DatabaseInitializer, SystemDbContextFactory
-│       ├── Domain/               # Company, User, CompanyInvitation, Expense, ExpenseStatus, OutboxMessage, PaymentWebhookEvent
+│       ├── Domain/               # Company, User, CompanyInvitation, Expense, ExpenseCategories, ExpenseStatus, OutboxMessage, PaymentWebhookEvent
 │       ├── Dtos/                 # Request/Response records & pagination contracts
 │       ├── Exceptions/           # DomainException hierarchy & GlobalExceptionHandler
-│       ├── Services/             # CompanyOnboardingService, AuthService, ExpenseService, DuplicateDetector, MonthlyTotalCache, WebhookService
+│       ├── Services/             # CompanyOnboardingService, AuthService, ExpenseService, DuplicateDetector, MonthlyTotalCache, WebhookService, GeminiCategorySuggestionProvider, MockCategorySuggestionProvider, CategorySuggestionService
 │       ├── appsettings.json
 │       └── Program.cs
 └── tests/

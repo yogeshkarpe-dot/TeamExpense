@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using TeamExpense.Api.Domain;
 
 namespace TeamExpense.Api.Dtos;
@@ -84,7 +85,16 @@ public sealed class SuggestCategoryRequest
     public string Description { get; set; } = string.Empty;
 }
 
+public static class CategorySuggestionSources
+{
+    public const string Gemini = "Gemini";
+    public const string Mock = "Mock";
+    public const string Fallback = "Fallback";
+}
+
 public sealed record SuggestCategoryResponse(
     string SuggestedCategory,
-    bool FallbackUsed,
-    string? FallbackReason);
+    string Source,
+    bool IsFallback,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Message = null);

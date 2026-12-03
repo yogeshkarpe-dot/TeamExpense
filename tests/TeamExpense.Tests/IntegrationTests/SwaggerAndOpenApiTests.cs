@@ -100,6 +100,18 @@ public sealed class SwaggerAndOpenApiTests : IClassFixture<TeamExpenseApiFactory
         var webhookSecurity = paths.GetProperty("/webhooks/payment").GetProperty("post").GetProperty("security");
         Assert.Contains(webhookSecurity.EnumerateArray(),
             req => req.TryGetProperty(OpenApiConfiguration.PaymentWebhookSchemeId, out _));
+
+        // Suggest-category OpenAPI spec includes request and response examples
+        var suggestPost = paths.GetProperty("/api/expenses/suggest-category").GetProperty("post");
+        var suggestRequestMedia = suggestPost.GetProperty("requestBody").GetProperty("content").GetProperty("application/json");
+        Assert.Equal("Taxi to client office", suggestRequestMedia.GetProperty("example").GetProperty("description").GetString());
+
+        var suggestOkMedia = suggestPost.GetProperty("responses").GetProperty("200").GetProperty("content").GetProperty("application/json");
+        var examples = suggestOkMedia.GetProperty("examples");
+        Assert.Equal("Travel", examples.GetProperty("geminiSuccess").GetProperty("value").GetProperty("suggestedCategory").GetString());
+        Assert.Equal("Gemini", examples.GetProperty("geminiSuccess").GetProperty("value").GetProperty("source").GetString());
+        Assert.Equal("Mock", examples.GetProperty("mockSuccess").GetProperty("value").GetProperty("source").GetString());
+        Assert.Equal("Fallback", examples.GetProperty("safeFallback").GetProperty("value").GetProperty("source").GetString());
     }
 
     [Fact]

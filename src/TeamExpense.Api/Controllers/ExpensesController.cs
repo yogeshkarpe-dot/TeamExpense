@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.AspNetCore.RateLimiting;
 using TeamExpense.Api.Auth;
 using TeamExpense.Api.Domain;
 using TeamExpense.Api.Dtos;
@@ -14,14 +15,14 @@ namespace TeamExpense.Api.Controllers;
 public sealed class ExpensesController : ControllerBase
 {
     private readonly IExpenseService _expenseService;
-    private readonly ICategorySuggester _categorySuggester;
+    private readonly ICategorySuggestionService _categorySuggestionService;
 
     public ExpensesController(
         IExpenseService expenseService,
-        ICategorySuggester categorySuggester)
+        ICategorySuggestionService categorySuggestionService)
     {
         _expenseService = expenseService;
-        _categorySuggester = categorySuggester;
+        _categorySuggestionService = categorySuggestionService;
     }
 
     [HttpPost]
@@ -133,16 +134,18 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpPost("suggest-category")]
+    [EnableRateLimiting(RateLimitingPolicies.CategorySuggestion)]
     [EndpointSummary("Suggest an expense category from description")]
-    [EndpointDescription("Runs a bounded-timeout local category classifier with safe fallback to 'Other' on invalid or delayed responses.")]
+    [EndpointDescription("Uses Gemini (source='Gemini') when Gemini is enabled with a configured API key, or deterministic local keyword matching (source='Mock') when disabled/unconfigured. Returns a safe HTTP 200 Fallback (source='Fallback', isFallback=true) if Gemini fails, times out, or returns an invalid category. Never reads or modifies expenses.")]
     [ProducesResponseType<SuggestCategoryResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status429TooManyRequests)]
     public async Task<ActionResult<SuggestCategoryResponse>> SuggestCategoryAsync(
         [FromBody] SuggestCategoryRequest request,
         CancellationToken cancellationToken)
     {
-        var suggestion = await _categorySuggester.SuggestAsync(request.Description, cancellationToken);
+        var suggestion = await _categorySuggestionService.SuggestAsync(request.Description, cancellationToken);
         return Ok(suggestion);
     }
 }
