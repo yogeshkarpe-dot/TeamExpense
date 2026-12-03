@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -28,25 +29,30 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
     private readonly string _tempDirectory;
     private readonly bool _ownsTempDirectory;
     private readonly bool _disableOutboxWorker;
+    private readonly Dictionary<string, string?> _configOverrides;
     private readonly Action<IServiceCollection>? _configureTestServices;
 
     public const string AcmeEmployeeKey = "demo-acme-employee-key";
     public const string AcmeApproverKey = "demo-acme-approver-key";
     public const string GlobexEmployeeKey = "demo-globex-employee-key";
     public const string GlobexApproverKey = "demo-globex-approver-key";
+    public const string DemoSeedPassword = "DemoPassword123!";
     public const string WebhookSecret = "demo-payment-webhook-secret";
+    public const string TestJwtSigningKey = "test-only-256-bit-signing-key-for-team-expense-integration-tests";
 
     public TeamExpenseApiFactory()
-        : this(existingDatabasePath: null, disableOutboxWorker: false, configureTestServices: null)
+        : this(existingDatabasePath: null, disableOutboxWorker: false, configOverrides: null, configureTestServices: null)
     {
     }
 
     private TeamExpenseApiFactory(
         string? existingDatabasePath,
         bool disableOutboxWorker,
+        Dictionary<string, string?>? configOverrides,
         Action<IServiceCollection>? configureTestServices)
     {
         _disableOutboxWorker = disableOutboxWorker;
+        _configOverrides = configOverrides ?? new Dictionary<string, string?>(StringComparer.Ordinal);
         _configureTestServices = configureTestServices;
 
         if (string.IsNullOrWhiteSpace(existingDatabasePath))
@@ -71,8 +77,9 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
     public static TeamExpenseApiFactory Create(
         string? existingDatabasePath = null,
         bool disableOutboxWorker = false,
+        Dictionary<string, string?>? configOverrides = null,
         Action<IServiceCollection>? configureTestServices = null) =>
-        new(existingDatabasePath, disableOutboxWorker, configureTestServices);
+        new(existingDatabasePath, disableOutboxWorker, configOverrides, configureTestServices);
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -80,12 +87,24 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
 
         builder.ConfigureAppConfiguration((_, config) =>
         {
-            config.AddInMemoryCollection(new Dictionary<string, string?>
+            var settings = new Dictionary<string, string?>(StringComparer.Ordinal)
             {
                 ["ConnectionStrings:DefaultConnection"] = ConnectionString,
                 ["Outbox:PollingIntervalMs"] = "100",
-                ["Webhook:Secret"] = WebhookSecret
-            });
+                ["Webhook:Secret"] = WebhookSecret,
+                ["Jwt:SigningKey"] = TestJwtSigningKey,
+                ["Jwt:Issuer"] = "TeamExpense.Api",
+                ["Jwt:Audience"] = "TeamExpense.Client",
+                ["Jwt:ExpirationMinutes"] = "60",
+                ["DemoAuth:SeededUserPassword"] = DemoSeedPassword
+            };
+
+            foreach (var kvp in _configOverrides)
+            {
+                settings[kvp.Key] = kvp.Value;
+            }
+
+            config.AddInMemoryCollection(settings);
         });
 
         builder.ConfigureLogging(logging =>
@@ -118,6 +137,13 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
     {
         var client = CreateClient();
         client.DefaultRequestHeaders.Add(ApiKeyAuthenticationHandler.HeaderName, apiKey);
+        return client;
+    }
+
+    public HttpClient CreateBearerClient(string accessToken)
+    {
+        var client = CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         return client;
     }
 

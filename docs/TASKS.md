@@ -56,3 +56,10 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 - [x] Add optional `--seed-perf=100000` / `--benchmark-perf` CLI utility and verify `dotnet restore`, `dotnet build -c Release`, and `dotnet test -c Release`.
 - **Verify:** Final Release build (`0 Warning(s)`, `0 Error(s)`) and all tests pass cleanly.
 
+## Milestone 8: Dynamic Multi-Tenant Onboarding & JWT Auth
+- [x] Update `Company` and `User` entities (`IsActive`, `Permissions`, `PasswordHash`, globally unique `Email`), add `CompanyInvitation`, and generate `AddDynamicOnboardingAndJwtAuth` migration preserving existing data.
+- [x] Implement `JwtOptions` + `JwtSigningKeyProvider` (signing key kept outside source control; fail-closed outside Development), `JwtTokenService` (1-hour expiration), `ConfigureJwtBearerOptions`, `PolicyScheme` (`BearerOrApiKey`), `CompanyAdmin` policy, and endpoint rate limiting (`RegistrationRateLimit`, `LoginRateLimit`).
+- [x] Implement `CompaniesController` (`/api/companies/register`, `/api/companies/me`, `/api/companies/invitations`) and `AuthController` (`/api/auth/register`, `/api/auth/login`, `/api/auth/me`) with atomic provisioning/redemption, SHA-256 hashed single-use 24h invitation codes, and strict privilege-escalation / cross-tenant guards.
+- [x] Update OpenAPI / Swagger UI (`Bearer`, `DemoApiKey`, `PaymentWebhook` schemes and endpoint summaries), restrict demo credentials to Development/Testing, and update documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/REQUIREMENTS.md`).
+- **Verify:** `dotnet test TeamExpense.slnx` passes (`81/81`) covering all onboarding, concurrency, isolation, security, rate-limit, and legacy scenarios.
+

@@ -25,6 +25,8 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpPost]
+    [EndpointSummary("Submit a new expense")]
+    [EndpointDescription("Creates a Pending expense scoped to the authenticated user's company and checks for potential duplicates within ±3 days.")]
     [ProducesResponseType<CreateExpenseResponse>(StatusCodes.Status201Created)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
@@ -41,6 +43,8 @@ public sealed class ExpensesController : ControllerBase
 
     [HttpGet("{id:guid}")]
     [ActionName(nameof(GetByIdAsync))]
+    [EndpointSummary("Get an expense by ID")]
+    [EndpointDescription("Retrieves a single tenant-isolated expense. Returns 404 for nonexistent or cross-tenant IDs.")]
     [ProducesResponseType<ExpenseResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
@@ -53,6 +57,8 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpGet]
+    [EndpointSummary("List tenant expenses with filters and pagination")]
+    [EndpointDescription("Lists tenant-scoped expenses filtered by inclusive dates and status, sorted deterministically by ExpenseDate DESC, Id DESC.")]
     [ProducesResponseType<PagedResponse<ExpenseResponse>>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
@@ -76,6 +82,8 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpGet("monthly-total")]
+    [EndpointSummary("Get cached approved monthly expense total")]
+    [EndpointDescription("Returns the tenant-scoped monthly sum of Approved expenses for the requested year and month using IMemoryCache.")]
     [ProducesResponseType<MonthlyTotalResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
@@ -89,7 +97,9 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpPost("{id:guid}/approve")]
-    [Authorize(Policy = ApiKeyAuthenticationHandler.ApproverPermission)]
+    [Authorize(Policy = AppPermissions.Approver)]
+    [EndpointSummary("Approve a pending expense")]
+    [EndpointDescription("Requires Approver permission, forbids self-approval, enforces optimistic concurrency, and atomically writes an ExpenseApproved outbox notification.")]
     [ProducesResponseType<ExpenseResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
@@ -104,7 +114,9 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpPost("{id:guid}/reject")]
-    [Authorize(Policy = ApiKeyAuthenticationHandler.ApproverPermission)]
+    [Authorize(Policy = AppPermissions.Approver)]
+    [EndpointSummary("Reject a pending expense")]
+    [EndpointDescription("Requires Approver permission, forbids self-rejection, enforces optimistic concurrency, and records rejection reason without creating an outbox notification.")]
     [ProducesResponseType<ExpenseResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
@@ -121,6 +133,8 @@ public sealed class ExpensesController : ControllerBase
     }
 
     [HttpPost("suggest-category")]
+    [EndpointSummary("Suggest an expense category from description")]
+    [EndpointDescription("Runs a bounded-timeout local category classifier with safe fallback to 'Other' on invalid or delayed responses.")]
     [ProducesResponseType<SuggestCategoryResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]

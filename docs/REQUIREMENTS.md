@@ -113,7 +113,13 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 
 - Category suggestion endpoint/helper (`ICategorySuggester`) using a local deterministic/mock keyword classifier with timeout/invalid-output fallback so failures never block expense workflows. Implement only after all core requirements and tests are green.
 
-## Assumptions
+## 11. Dynamic Multi-Tenant Onboarding & JWT Auth Enhancement
+
+- **Company Registration (`POST /api/companies/register`):** Dynamically provisions a `Company` + initial `CompanyAdmin`/`Approver` `User` atomically using `IPasswordHasher<User>`, enforces globally unique lowercase email addresses (`409 Conflict` on duplicate), rate-limits requests (`429`), never exposes `PasswordHash`, and returns a 1-hour HS256 JWT.
+- **Company Profile (`GET /api/companies/me`) & Invitations (`POST /api/companies/invitations`):** Protected by `[Authorize]` and `CompanyAdmin` policy respectively; derives `CompanyId` strictly from authenticated claims; issues 24-hour single-use cryptographically random codes (stored hashed via SHA-256) strictly for `Employee` or `Approver` permissions.
+- **Invitation Redemption (`POST /api/auth/register`):** Validates invitation hash, expiration (`24h`), and exact email match; ignores client-supplied `companyId`/`role`/`permission`; atomically claims the invitation (`ConsumedAtUtc IS NULL`) before creating the `User` and populating `ConsumedByUserId` inside one transaction (`409 Conflict` on concurrent/repeat reuse); rate-limited.
+- **Login & Identity (`POST /api/auth/login`, `GET /api/auth/me`):** Authenticates active users via email + password (`401` on invalid credentials or inactive user/company), issues 1-hour JWT with `sub`, `user_id`, `company_id`, `permission` claims, validates issuer/audience/lifetime/signature (`Jwt:SigningKey` kept outside source control), and rate-limits login attempts (`429`).
+- **Demo Credentials Boundary:** Seeded Acme/Globex accounts and `DemoAuth` API keys remain restricted to `Development`/`Testing`.
 
 1. **Money & Currency:** Single currency (`USD`, 2 decimal places) stored as `long AmountMinorUnits` (cents). Input accepts decimal amount (rounded/validated to 2 decimal places) or minor units; API responses return both `amountMinorUnits` and formatted decimal `amount` for clarity.
 2. **Monthly Total Status Scope:** Monthly total sums `Approved` expenses for `(CompanyId, Year, Month)` based on `ExpenseDate`. Cache invalidation runs on Submit, Approve, and Reject under per-key in-process synchronization (single-instance deployment assumption).

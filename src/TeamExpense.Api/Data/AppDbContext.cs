@@ -38,6 +38,7 @@ public sealed class AppDbContext : DbContext
 
     public DbSet<Company> Companies => Set<Company>();
     public DbSet<User> Users => Set<User>();
+    public DbSet<CompanyInvitation> CompanyInvitations => Set<CompanyInvitation>();
     public DbSet<Expense> Expenses => Set<Expense>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
     public DbSet<PaymentWebhookEvent> PaymentWebhookEvents => Set<PaymentWebhookEvent>();
@@ -49,6 +50,7 @@ public sealed class AppDbContext : DbContext
 
         modelBuilder.Entity<Company>().HasQueryFilter(c => c.Id == CurrentCompanyId);
         modelBuilder.Entity<User>().HasQueryFilter(u => u.CompanyId == CurrentCompanyId);
+        modelBuilder.Entity<CompanyInvitation>().HasQueryFilter(i => i.CompanyId == CurrentCompanyId);
         modelBuilder.Entity<Expense>().HasQueryFilter(e => e.CompanyId == CurrentCompanyId);
         modelBuilder.Entity<OutboxMessage>().HasQueryFilter(m => m.CompanyId == CurrentCompanyId);
     }

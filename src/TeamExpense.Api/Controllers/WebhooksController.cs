@@ -18,6 +18,8 @@ public sealed class WebhooksController : ControllerBase
 
     [HttpPost("payment")]
     [AllowAnonymous]
+    [EndpointSummary("Process an idempotent payment webhook event")]
+    [EndpointDescription("Authenticates via X-Webhook-Secret and enforces atomic single-execution idempotency using PaymentWebhookEvents unique EventId constraints.")]
     [ProducesResponseType<PaymentWebhookResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]

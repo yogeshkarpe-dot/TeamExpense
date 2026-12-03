@@ -19,6 +19,10 @@ public sealed class CompanyConfiguration : IEntityTypeConfiguration<Company>
             .IsRequired()
             .HasMaxLength(200);
 
+        builder.Property(c => c.IsActive)
+            .IsRequired()
+            .HasDefaultValue(true);
+
         builder.Property(c => c.CreatedAtUtc)
             .IsRequired();
 

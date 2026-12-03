@@ -1,10 +1,16 @@
+using System.Globalization;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TeamExpense.Api.Auth;
 using TeamExpense.Api.Background;
 using TeamExpense.Api.Data;
+using TeamExpense.Api.Domain;
 using TeamExpense.Api.Exceptions;
 using TeamExpense.Api.OpenApi;
 using TeamExpense.Api.Services;
@@ -13,6 +19,10 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.Configure<DemoAuthOptions>(
     builder.Configuration.GetSection(DemoAuthOptions.SectionName));
+builder.Services.Configure<JwtOptions>(
+    builder.Configuration.GetSection(JwtOptions.SectionName));
+builder.Services.Configure<RateLimitingSettings>(
+    builder.Configuration.GetSection(RateLimitingSettings.SectionName));
 builder.Services.Configure<OutboxOptions>(
     builder.Configuration.GetSection(OutboxOptions.SectionName));
 builder.Services.Configure<WebhookOptions>(
@@ -36,7 +46,14 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
 }, optionsLifetime: ServiceLifetime.Singleton);
 
 builder.Services.AddSingleton<ISystemDbContextFactory, SystemDbContextFactory>();
+builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
+builder.Services.AddSingleton<JwtSigningKeyProvider>();
+builder.Services.AddSingleton<IConfigureOptions<JwtBearerOptions>, ConfigureJwtBearerOptions>();
+builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
+
 builder.Services.AddScoped<DatabaseInitializer>();
+builder.Services.AddScoped<ICompanyOnboardingService, CompanyOnboardingService>();
+builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDuplicateDetector, DuplicateDetector>();
 builder.Services.AddSingleton<MonthlyTotalLockStore>();
 builder.Services.AddScoped<IMonthlyTotalCache, MonthlyTotalCache>();
@@ -49,17 +66,107 @@ builder.Services.AddScoped<IApprovalNotificationSender, LoggingApprovalNotificat
 builder.Services.AddScoped<IOutboxProcessor, OutboxProcessor>();
 builder.Services.AddHostedService<OutboxProcessorHostedService>();
 
+const string defaultAuthScheme = "BearerOrApiKey";
+
 builder.Services
-    .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
+    .AddAuthentication(options =>
+    {
+        options.DefaultScheme = defaultAuthScheme;
+        options.DefaultAuthenticateScheme = defaultAuthScheme;
+        options.DefaultChallengeScheme = defaultAuthScheme;
+        options.DefaultForbidScheme = defaultAuthScheme;
+    })
+    .AddPolicyScheme(defaultAuthScheme, "JWT Bearer or Demo API Key", options =>
+    {
+        options.ForwardDefaultSelector = context =>
+        {
+            if (context.Request.Headers.TryGetValue("Authorization", out var authHeaders) &&
+                authHeaders.Any(v => !string.IsNullOrWhiteSpace(v)))
+            {
+                return JwtBearerDefaults.AuthenticationScheme;
+            }
+
+            if (context.Request.Headers.ContainsKey(ApiKeyAuthenticationHandler.HeaderName))
+            {
+                return ApiKeyAuthenticationHandler.SchemeName;
+            }
+
+            return JwtBearerDefaults.AuthenticationScheme;
+        };
+    })
+    .AddJwtBearer()
     .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(
         ApiKeyAuthenticationHandler.SchemeName,
         _ => { });
 
 builder.Services.AddAuthorization(options =>
 {
-    options.AddPolicy(ApiKeyAuthenticationHandler.ApproverPermission, policy =>
+    options.AddPolicy(AppPermissions.Approver, policy =>
         policy.RequireAuthenticatedUser()
-              .RequireClaim(HttpTenantContext.PermissionClaimType, ApiKeyAuthenticationHandler.ApproverPermission));
+              .RequireClaim(HttpTenantContext.PermissionClaimType, AppPermissions.Approver));
+
+    options.AddPolicy(AppPermissions.CompanyAdmin, policy =>
+        policy.RequireAuthenticatedUser()
+              .RequireClaim(HttpTenantContext.PermissionClaimType, AppPermissions.CompanyAdmin));
+});
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, _) =>
+    {
+        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        }
+
+        var problemDetailsService = context.HttpContext.RequestServices.GetRequiredService<IProblemDetailsService>();
+        await problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+        {
+            HttpContext = context.HttpContext,
+            ProblemDetails = new ProblemDetails
+            {
+                Status = StatusCodes.Status429TooManyRequests,
+                Title = "Too Many Requests",
+                Detail = "Too many authentication requests. Please retry after a brief wait.",
+                Instance = context.HttpContext.Request.Path
+            }
+        });
+    };
+
+    options.AddPolicy(RateLimitingPolicies.Registration, httpContext =>
+    {
+        var settings = httpContext.RequestServices.GetRequiredService<IOptionsMonitor<RateLimitingSettings>>().CurrentValue;
+        var partition = httpContext.Connection.RemoteIpAddress?.ToString() ?? "local";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: $"reg:{partition}",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = Math.Max(1, settings.RegistrationPermitLimit),
+                Window = TimeSpan.FromSeconds(Math.Max(1, settings.RegistrationWindowSeconds)),
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+
+    options.AddPolicy(RateLimitingPolicies.Login, httpContext =>
+    {
+        var settings = httpContext.RequestServices.GetRequiredService<IOptionsMonitor<RateLimitingSettings>>().CurrentValue;
+        var partition = httpContext.Connection.RemoteIpAddress?.ToString() ?? "local";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: $"login:{partition}",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = Math.Max(1, settings.LoginPermitLimit),
+                Window = TimeSpan.FromSeconds(Math.Max(1, settings.LoginWindowSeconds)),
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
 });
 
 builder.Services.AddControllers()
@@ -76,6 +183,9 @@ var app = builder.Build();
 
 using (var scope = app.Services.CreateScope())
 {
+    // Fail fast on startup if JWT signing configuration is invalid/missing outside Development.
+    _ = scope.ServiceProvider.GetRequiredService<JwtSigningKeyProvider>();
+
     var initializer = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
     await initializer.InitializeAsync();
 
@@ -109,7 +219,7 @@ using (var scope = app.Services.CreateScope())
     if (demoAuth.Enabled)
     {
         app.Logger.LogWarning(
-            "Demo API-key authentication is ENABLED with {KeyCount} configured local demo credentials. Do not use DemoAuth in production.",
+            "Demo authentication is ENABLED with {KeyCount} configured local demo API keys. Do not use DemoAuth in production.",
             demoAuth.ApiKeys.Count);
     }
 }
@@ -133,6 +243,7 @@ else
 }
 
 app.UseAuthentication();
+app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapControllers();

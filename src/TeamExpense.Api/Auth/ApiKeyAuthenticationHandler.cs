@@ -13,7 +13,7 @@ public sealed class ApiKeyAuthenticationHandler : AuthenticationHandler<Authenti
 {
     public const string SchemeName = "ApiKey";
     public const string HeaderName = "X-Api-Key";
-    public const string ApproverPermission = "Approver";
+    public const string ApproverPermission = AppPermissions.Approver;
 
     private readonly IOptionsMonitor<DemoAuthOptions> _demoAuthOptions;
 

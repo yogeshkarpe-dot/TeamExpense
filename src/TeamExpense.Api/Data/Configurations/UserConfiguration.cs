@@ -26,6 +26,18 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
             .IsRequired()
             .HasMaxLength(50);
 
+        builder.Property(u => u.Permissions)
+            .IsRequired()
+            .HasMaxLength(200)
+            .HasDefaultValue(string.Empty);
+
+        builder.Property(u => u.PasswordHash)
+            .HasMaxLength(512);
+
+        builder.Property(u => u.IsActive)
+            .IsRequired()
+            .HasDefaultValue(true);
+
         builder.Property(u => u.CreatedAtUtc)
             .IsRequired();
 
@@ -34,7 +46,9 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
             .HasForeignKey(u => u.CompanyId)
             .OnDelete(DeleteBehavior.Restrict);
 
-        builder.HasIndex(u => new { u.CompanyId, u.Email })
+        builder.HasIndex(u => u.CompanyId);
+
+        builder.HasIndex(u => u.Email)
             .IsUnique();
     }
 }

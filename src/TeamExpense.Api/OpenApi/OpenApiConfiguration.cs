@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.OpenApi;
 using TeamExpense.Api.Auth;
@@ -7,6 +8,7 @@ namespace TeamExpense.Api.OpenApi;
 
 public static class OpenApiConfiguration
 {
+    public const string BearerSchemeId = JwtBearerDefaults.AuthenticationScheme;
     public const string DemoApiKeySchemeId = "DemoApiKey";
     public const string PaymentWebhookSchemeId = "PaymentWebhook";
 
@@ -17,25 +19,41 @@ public static class OpenApiConfiguration
             options.AddDocumentTransformer((document, _, _) =>
             {
                 document.Info.Title = "Team Expense API";
+                document.Info.Description =
+                    "Multi-tenant Team Expense API supporting dynamic company onboarding, single-use user invitations, " +
+                    "JWT Bearer authentication, and optional Development-only demo API keys.";
+
                 document.Components ??= new OpenApiComponents();
                 document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
 
-                // Matches ApiKeyAuthenticationHandler, which reads the X-Api-Key header directly (not Bearer).
+                document.Components.SecuritySchemes[BearerSchemeId] = new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer",
+                    BearerFormat = "JWT",
+                    In = ParameterLocation.Header,
+                    Description =
+                        "JWT Bearer token from POST /api/companies/register, POST /api/auth/register, or POST /api/auth/login."
+                };
+
                 document.Components.SecuritySchemes[DemoApiKeySchemeId] = new OpenApiSecurityScheme
                 {
                     Type = SecuritySchemeType.ApiKey,
                     Name = ApiKeyAuthenticationHandler.HeaderName,
                     In = ParameterLocation.Header,
-                    Description = "Demo API key via X-Api-Key header (e.g. demo-acme-employee-key, demo-acme-approver-key)."
+                    Description =
+                        "Development/Test-only demo API key via X-Api-Key header " +
+                        "(e.g. demo-acme-employee-key, demo-acme-approver-key). Disabled in Production."
                 };
 
-                // Matches PaymentWebhookService, which validates the X-Webhook-Secret header directly.
                 document.Components.SecuritySchemes[PaymentWebhookSchemeId] = new OpenApiSecurityScheme
                 {
                     Type = SecuritySchemeType.ApiKey,
                     Name = WebhookOptions.SecretHeaderName,
                     In = ParameterLocation.Header,
-                    Description = "Payment webhook secret via X-Webhook-Secret header (demo-payment-webhook-secret)."
+                    Description =
+                        "Payment webhook shared secret via X-Webhook-Secret header " +
+                        "(demo-payment-webhook-secret in Development)."
                 };
 
                 return Task.CompletedTask;
@@ -50,6 +68,10 @@ public static class OpenApiConfiguration
                 if (requiresAuthorize && !allowsAnonymous)
                 {
                     operation.Security ??= [];
+                    operation.Security.Add(new OpenApiSecurityRequirement
+                    {
+                        [new OpenApiSecuritySchemeReference(BearerSchemeId, context.Document)] = []
+                    });
                     operation.Security.Add(new OpenApiSecurityRequirement
                     {
                         [new OpenApiSecuritySchemeReference(DemoApiKeySchemeId, context.Document)] = []
@@ -71,4 +93,3 @@ public static class OpenApiConfiguration
         return services;
     }
 }
-

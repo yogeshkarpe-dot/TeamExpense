@@ -17,6 +17,8 @@ public sealed class HealthController : ControllerBase
     }
 
     [HttpGet]
+    [EndpointSummary("Health check")]
+    [EndpointDescription("Verifies SQLite database connectivity without requiring authentication.")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> GetAsync(CancellationToken cancellationToken)

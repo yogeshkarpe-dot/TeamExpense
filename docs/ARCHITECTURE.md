@@ -16,14 +16,14 @@ TeamExpense/
 │   └── TASKS.md
 ├── src/
 │   └── TeamExpense.Api/
-│       ├── Auth/                 # ApiKeyAuthenticationHandler, DemoAuthOptions, TenantContext
+│       ├── Auth/                 # ApiKeyAuthenticationHandler, JwtOptions/TokenService, HttpTenantContext, RateLimiting
 │       ├── Background/           # OutboxProcessorHostedService
-│       ├── Controllers/          # ExpensesController, WebhooksController, HealthController
-│       ├── Data/                 # AppDbContext, Entity configurations, DatabaseInitializer, SystemDbContextFactory
-│       ├── Domain/               # Company, User, Expense, ExpenseStatus, OutboxMessage, PaymentWebhookEvent
+│       ├── Controllers/          # CompaniesController, AuthController, ExpensesController, WebhooksController, HealthController
+│       ├── Data/                 # AppDbContext, Entity configurations, Migrations, DatabaseInitializer, SystemDbContextFactory
+│       ├── Domain/               # Company, User, CompanyInvitation, Expense, ExpenseStatus, OutboxMessage, PaymentWebhookEvent
 │       ├── Dtos/                 # Request/Response records & pagination contracts
 │       ├── Exceptions/           # DomainException hierarchy & GlobalExceptionHandler
-│       ├── Services/             # ExpenseService, DuplicateDetector, MonthlyTotalCache, WebhookService
+│       ├── Services/             # CompanyOnboardingService, AuthService, ExpenseService, DuplicateDetector, MonthlyTotalCache, WebhookService
 │       ├── appsettings.json
 │       └── Program.cs
 └── tests/
@@ -36,10 +36,10 @@ TeamExpense/
 
 | # | Decision | Implementation | Why |
 |---|----------|----------------|-----|
-| 1 | Shared-DB multi-tenancy (`CompanyId`) | Every `Expense` and `OutboxMessage` stores `CompanyId` | Simple operational footprint for 2+ companies in one SQLite DB |
-| 2 | Scoped tenant context + EF global query filters | `ITenantContext` reads `CompanyId`/`UserId` from `HttpContext.User`; `AppDbContext` applies `HasQueryFilter(e => e.CompanyId == _tenantContext.CompanyId)` | Impossible to accidentally leak another tenant's rows in standard EF queries |
-| 3 | Configured demo API-key auth | `AuthenticationHandler<AuthenticationSchemeOptions>` validates `X-Api-Key` against configured key map and builds server-derived `ClaimsPrincipal` | Never trusts client-supplied tenant or role headers; easy to test and explain |
-| 4 | Policy-based `Approver` authorization | `options.AddPolicy("Approver", p => p.RequireClaim("permission", "Approver"))` | Decouples endpoint authorization from hardcoded role checks |
+| 1 | Shared-DB multi-tenancy (`CompanyId`) | Every `User`, `CompanyInvitation`, `Expense`, and `OutboxMessage` stores `CompanyId` | Supports unlimited dynamic companies alongside seeded tenants in one SQLite DB |
+| 2 | Scoped tenant context + EF global query filters | `ITenantContext` reads `CompanyId`/`UserId` from `HttpContext.User`; `AppDbContext` applies `HasQueryFilter` (`CompanyId == _tenantContext.CompanyId`) across `Company`, `User`, `CompanyInvitation`, `Expense`, and `OutboxMessage` | Impossible to accidentally leak another tenant's rows in standard EF queries |
+| 3 | Dual auth (`Bearer` JWT + Dev-only `DemoApiKey`) | `PolicyScheme` forwards `Authorization: Bearer` to `JwtBearer` (1h HS256 JWT + active check) and `X-Api-Key` to `ApiKeyAuthenticationHandler` (`DemoAuth:Enabled` in Dev/Test only) | Supports dynamic password/invitation auth and original demo API keys cleanly without trusting client headers |
+| 4 | Policy-based `Approver` & `CompanyAdmin` authorization | `Approver` and `CompanyAdmin` policies enforce server-derived `permission` claims (`Employee`, `Approver`, `CompanyAdmin`) | Decouples endpoint authorization from hardcoded role checks and prevents privilege escalation |
 | 5 | Integer minor units for money | `long AmountMinorUnits` (e.g., `$12.34` = `1234`) | Exact arithmetic with zero floating-point rounding drift |
 | 6 | DB-side filtering, paging & indexes | `AsNoTracking()`, SQL `WHERE`/`ORDER BY`/`LIMIT`/`OFFSET`, composite indexes on `(CompanyId, ExpenseDate, Id)` and `(CompanyId, Status, ExpenseDate, Id)` | Fast execution at 100,000+ rows without loading entities into memory |
 | 7 | Optimistic concurrency token | `Expense.Status` (and `ConcurrencyToken`) configured with `.IsConcurrencyToken()` | Prevents double-approval / concurrent state corruption in SQLite and triggers `DbUpdateConcurrencyException` → `409 Conflict` |
@@ -53,6 +53,36 @@ TeamExpense/
 ## 3. Data Model
 
 ```text
+Company
+- Id (Guid, PK)
+- Slug (string, max 64, UNIQUE)
+- Name (string, max 200)
+- IsActive (bool, default true)
+- CreatedAtUtc (DateTime)
+
+User
+- Id (Guid, PK)
+- CompanyId (Guid, FK, indexed)
+- Email (string, max 200, globally UNIQUE)
+- DisplayName (string, max 120)
+- Role (string, max 50)
+- Permissions (string, max 200, comma-separated canonical permissions)
+- PasswordHash (string?, max 512, PBKDF2 via IPasswordHasher<User>)
+- IsActive (bool, default true)
+- CreatedAtUtc (DateTime)
+
+CompanyInvitation
+- Id (Guid, PK)
+- CompanyId (Guid, FK)
+- CreatedByUserId (Guid, FK)
+- InvitedEmail (string, max 200)
+- Permission (string, max 50: Employee | Approver)
+- CodeHash (string, max 64, SHA-256 hex, UNIQUE)
+- CreatedAtUtc (DateTime)
+- ExpiresAtUtc (DateTime, +24 hours)
+- ConsumedAtUtc (DateTime?)
+- ConsumedByUserId (Guid?, FK)
+
 Expense
 - Id (Guid, PK)
 - CompanyId (string, required, indexed)

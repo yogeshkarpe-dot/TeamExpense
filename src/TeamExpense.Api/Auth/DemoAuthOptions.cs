@@ -9,6 +9,7 @@ public sealed class DemoAuthOptions
     public const string SectionName = "DemoAuth";
 
     public bool Enabled { get; set; }
+    public string SeededUserPassword { get; set; } = string.Empty;
     public Dictionary<string, DemoCredentialEntry> ApiKeys { get; set; } = new(StringComparer.Ordinal);
 }
 

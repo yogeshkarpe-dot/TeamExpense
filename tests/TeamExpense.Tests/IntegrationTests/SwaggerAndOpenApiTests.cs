@@ -52,6 +52,11 @@ public sealed class SwaggerAndOpenApiTests : IClassFixture<TeamExpenseApiFactory
 
         var securitySchemes = root.GetProperty("components").GetProperty("securitySchemes");
 
+        var bearerScheme = securitySchemes.GetProperty(OpenApiConfiguration.BearerSchemeId);
+        Assert.Equal("http", bearerScheme.GetProperty("type").GetString());
+        Assert.Equal("bearer", bearerScheme.GetProperty("scheme").GetString());
+        Assert.Equal("JWT", bearerScheme.GetProperty("bearerFormat").GetString());
+
         var demoApiKey = securitySchemes.GetProperty(OpenApiConfiguration.DemoApiKeySchemeId);
         Assert.Equal("apiKey", demoApiKey.GetProperty("type").GetString());
         Assert.Equal("header", demoApiKey.GetProperty("in").GetString());
@@ -64,23 +69,37 @@ public sealed class SwaggerAndOpenApiTests : IClassFixture<TeamExpenseApiFactory
 
         var paths = root.GetProperty("paths");
 
-        // Protected tenant endpoints use DemoApiKey
-        var expensesPostSecurity = paths.GetProperty("/api/expenses").GetProperty("post").GetProperty("security");
-        Assert.Contains(expensesPostSecurity.EnumerateArray(),
-            req => req.TryGetProperty(OpenApiConfiguration.DemoApiKeySchemeId, out _));
+        // Protected tenant endpoints support Bearer JWT and DemoApiKey
+        foreach (var protectedOp in new[]
+        {
+            paths.GetProperty("/api/expenses").GetProperty("post"),
+            paths.GetProperty("/api/expenses/{id}/approve").GetProperty("post"),
+            paths.GetProperty("/api/companies/me").GetProperty("get"),
+            paths.GetProperty("/api/companies/invitations").GetProperty("post"),
+            paths.GetProperty("/api/auth/me").GetProperty("get")
+        })
+        {
+            var sec = protectedOp.GetProperty("security");
+            Assert.Contains(sec.EnumerateArray(), req => req.TryGetProperty(OpenApiConfiguration.BearerSchemeId, out _));
+            Assert.Contains(sec.EnumerateArray(), req => req.TryGetProperty(OpenApiConfiguration.DemoApiKeySchemeId, out _));
+        }
 
-        var approvePostSecurity = paths.GetProperty("/api/expenses/{id}/approve").GetProperty("post").GetProperty("security");
-        Assert.Contains(approvePostSecurity.EnumerateArray(),
-            req => req.TryGetProperty(OpenApiConfiguration.DemoApiKeySchemeId, out _));
+        // Registration, login, and health stay public (no JWT security requirement)
+        foreach (var publicOp in new[]
+        {
+            paths.GetProperty("/health").GetProperty("get"),
+            paths.GetProperty("/api/companies/register").GetProperty("post"),
+            paths.GetProperty("/api/auth/register").GetProperty("post"),
+            paths.GetProperty("/api/auth/login").GetProperty("post")
+        })
+        {
+            Assert.False(publicOp.TryGetProperty("security", out var sec) && sec.GetArrayLength() > 0);
+        }
 
         // Webhook endpoint uses PaymentWebhook
         var webhookSecurity = paths.GetProperty("/webhooks/payment").GetProperty("post").GetProperty("security");
         Assert.Contains(webhookSecurity.EnumerateArray(),
             req => req.TryGetProperty(OpenApiConfiguration.PaymentWebhookSchemeId, out _));
-
-        // Health endpoint stays public (no security requirement)
-        var healthGet = paths.GetProperty("/health").GetProperty("get");
-        Assert.False(healthGet.TryGetProperty("security", out var healthSecurity) && healthSecurity.GetArrayLength() > 0);
     }
 
     [Fact]
