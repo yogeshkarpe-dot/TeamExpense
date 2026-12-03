@@ -371,6 +371,104 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
             "Client lunch meeting downtown",
             "Meals");
         Assert.Empty(otherCompany.DuplicateWarnings);
+
+        // -4 days outside window from 2026-12-10 (also >3 days from 2026-12-07? 2026-12-03 is -4 days from 2026-12-07) -> NO warning
+        var minusFourDays = await PostExpenseAsync(
+            acmeEmployee,
+            125.50m,
+            "2026-12-03",
+            "Client lunch meeting downtown",
+            "Meals");
+        Assert.Empty(minusFourDays.DuplicateWarnings);
+
+        // Exact 0.60 boundary (3/5 = 0.60 -> warns) vs 0.5714 (4/7 -> does NOT warn)
+        var thresholdBase = await PostExpenseAsync(
+            acmeEmployee,
+            310.00m,
+            "2026-09-10",
+            "Lunch team meeting",
+            "Meals");
+        Assert.Empty(thresholdBase.DuplicateWarnings);
+
+        var exact060 = await PostExpenseAsync(
+            acmeEmployee,
+            310.00m,
+            "2026-09-10",
+            "Lunch team meeting downtown austin",
+            "Meals");
+        Assert.Single(exact060.DuplicateWarnings);
+        Assert.Equal(0.60, exact060.DuplicateWarnings[0].SimilarityScore, precision: 4);
+
+        var below060Base = await PostExpenseAsync(
+            acmeEmployee,
+            320.00m,
+            "2026-09-10",
+            "Quarterly partner review dinner",
+            "Meals");
+        Assert.Empty(below060Base.DuplicateWarnings);
+
+        // {quarterly, partner, review, dinner} (4) vs {quarterly, partner, review, dinner, austin, downtown, hotel} (7) => 4/7 = 0.5714 (< 0.60)
+        var justBelow060 = await PostExpenseAsync(
+            acmeEmployee,
+            320.00m,
+            "2026-09-10",
+            "Quarterly partner review dinner austin downtown hotel",
+            "Meals");
+        Assert.Empty(justBelow060.DuplicateWarnings);
+    }
+
+    [Fact]
+    public async Task ListExpenses_UndefinedStatusEnumInteger_Returns400ProblemDetails()
+    {
+        using var client = _factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
+        var response = await client.GetAsync("/api/expenses?status=99");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+    }
+
+    [Fact]
+    public async Task Expenses_PreserveFinancialPrecision_AtMinMaxAndBinaryFloatTrapValues()
+    {
+        using var employee = _factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
+        using var approver = _factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeApproverKey);
+
+        var min = await PostExpenseAsync(employee, 0.01m, "2026-08-01", "Minimum cent", "Supplies");
+        var max = await PostExpenseAsync(employee, 1_000_000.00m, "2026-08-01", "Maximum amount", "Software");
+        var p1 = await PostExpenseAsync(employee, 0.10m, "2026-08-02", "Float trap one", "Meals");
+        var p2 = await PostExpenseAsync(employee, 0.20m, "2026-08-02", "Float trap two", "Meals");
+
+        Assert.Equal(1L, min.Expense.AmountMinorUnits);
+        Assert.Equal(100_000_000L, max.Expense.AmountMinorUnits);
+        Assert.Equal(10L, p1.Expense.AmountMinorUnits);
+        Assert.Equal(20L, p2.Expense.AmountMinorUnits);
+
+        Assert.Equal(HttpStatusCode.OK, (await approver.PostAsync($"/api/expenses/{p1.Expense.Id}/approve", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await approver.PostAsync($"/api/expenses/{p2.Expense.Id}/approve", null)).StatusCode);
+
+        var total = await employee.GetFromJsonAsync<MonthlyTotalResponse>(
+            "/api/expenses/monthly-total?year=2026&month=8", JsonOptions);
+        Assert.Equal(30L, total!.TotalMinorUnits);
+        Assert.Equal(0.30m, total.TotalAmount);
+    }
+
+    [Fact]
+    public async Task ExpensesEndpoints_WithoutApiKey_Return401ProblemDetails()
+    {
+        using var unauth = _factory.CreateClient();
+        var randomId = Guid.NewGuid();
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await unauth.PostAsJsonAsync("/api/expenses", new
+        {
+            amount = 10.00m,
+            currency = "USD",
+            expenseDate = "2026-12-01",
+            description = "Test",
+            category = "Meals"
+        })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await unauth.GetAsync("/api/expenses")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await unauth.GetAsync($"/api/expenses/{randomId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await unauth.GetAsync("/api/expenses/monthly-total")).StatusCode);
     }
 
     [Fact]
@@ -419,7 +517,7 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
                 pAmount.Value = 1000 + (i % 500);
                 pDate.Value = baseDate.AddDays(i % 360).ToString("yyyy-MM-dd");
                 pDesc.Value = $"Bulk expense {i}";
-                pStatus.Value = (i % 4) switch
+                pStatus.Value = ((i / 2) % 4) switch
                 {
                     0 => "Pending",
                     1 => "Approved",

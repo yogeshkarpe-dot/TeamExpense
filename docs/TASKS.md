@@ -5,9 +5,9 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 ## Milestone 1: Solution Setup & Core Foundation (~30 min)
 - [x] Create `TeamExpense.slnx`, `src/TeamExpense.Api` (.NET 10 Web API), and `tests/TeamExpense.Tests` (xUnit).
 - [x] Add NuGet packages:
-  - API: `Microsoft.EntityFrameworkCore.Sqlite`, `Microsoft.EntityFrameworkCore.Design`, `Microsoft.AspNetCore.OpenApi`, `Scalar.AspNetCore`.
+  - API: `Microsoft.EntityFrameworkCore.Sqlite`, `Microsoft.EntityFrameworkCore.Design`, `Microsoft.AspNetCore.OpenApi`, `Swashbuckle.AspNetCore.SwaggerUI`.
   - Tests: `Microsoft.AspNetCore.Mvc.Testing`, `Microsoft.EntityFrameworkCore.Sqlite`.
-- [x] Configure `IExceptionHandler` + `ProblemDetails`, `ILogger`, OpenAPI + Scalar, and `Program.cs` (`public partial class Program` for `WebApplicationFactory`).
+- [x] Configure `IExceptionHandler` + `ProblemDetails`, `ILogger`, built-in OpenAPI + Swagger UI (`/swagger`), and `Program.cs` (`public partial class Program` for `WebApplicationFactory`).
 - **Verify:** `dotnet build` succeeds with zero errors.
 
 ## Milestone 2: Multi-Tenant Auth & SQLite Data Layer (~45 min)
@@ -51,7 +51,8 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 - **Verify:** `dotnet test` passes 100% against real SQLite.
 
 ## Milestone 7: Documentation & Optional Bonus (~15 min)
-- [ ] Write `README.md` (how to run, demo API keys, key architectural decisions, duplicate detection explanation, what would be improved with more time).
-- [ ] (Optional Bonus, only if core milestones are green and time remains) Add `ICategorySuggester` with deterministic/mock classifier and timeout/invalid-response fallback.
-- **Verify:** Final `dotnet build` and `dotnet test` pass cleanly.
+- [x] Write `README.md` (how to run, demo API keys, key architectural decisions, duplicate detection explanation, what would be improved with more time).
+- [x] (Optional Bonus) Add `ICategorySuggester` (`MockKeywordCategoryModel` + `ResilientCategorySuggester`) with bounded timeout and invalid-response fallback (`POST /api/expenses/suggest-category`) + tests.
+- [x] Add optional `--seed-perf=100000` / `--benchmark-perf` CLI utility and verify `dotnet restore`, `dotnet build -c Release`, and `dotnet test -c Release`.
+- **Verify:** Final Release build (`0 Warning(s)`, `0 Error(s)`) and all tests pass cleanly.
 

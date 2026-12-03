@@ -96,7 +96,7 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 ## 8. Error Handling, OpenAPI & Documentation
 
 - Global `IExceptionHandler` maps unhandled exceptions and domain/validation/concurrency errors cleanly to RFC 7807 `ProblemDetails`.
-- OpenAPI document + Scalar UI enabled in development for interactive inspection.
+- Built-in .NET 10 OpenAPI document (`/openapi/v1.json`) and Swagger UI (`/swagger`) enabled in `Development` only, with `DemoApiKey` (`X-Api-Key`) and `PaymentWebhook` (`X-Webhook-Secret`) security schemes configured.
 - `README.md` documents how to run, key architectural decisions, duplicate detection logic, and future improvements.
 
 ## 9. Testing

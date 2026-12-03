@@ -242,6 +242,98 @@ public sealed class ApprovalAndOutboxTests
     }
 
     [Fact]
+    public async Task Approve_EmployeeWithForgedRoleAndCompanyHeaders_StillReturns403()
+    {
+        await using var factory = TeamExpenseApiFactory.Create(disableOutboxWorker: true);
+        await factory.InitializeAsync();
+
+        var expenseId = await CreateExpenseAsync(factory, TeamExpenseApiFactory.AcmeEmployeeKey, 35.00m);
+
+        using var spoofedClient = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
+        spoofedClient.DefaultRequestHeaders.Add("X-Role", "Approver");
+        spoofedClient.DefaultRequestHeaders.Add("X-Permissions", "Approver");
+        spoofedClient.DefaultRequestHeaders.Add("X-Company-Id", DemoSeedIds.GlobexCompanyId.ToString());
+
+        var response = await spoofedClient.PostAsync($"/api/expenses/{expenseId}/approve", null);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ConcurrentApproveAndReject_AllowOnlyOneTransition_WithConsistentOutbox()
+    {
+        await using var factory = TeamExpenseApiFactory.Create(disableOutboxWorker: true);
+        await factory.InitializeAsync();
+
+        var expenseId = await CreateExpenseAsync(factory, TeamExpenseApiFactory.AcmeEmployeeKey, 88.00m);
+
+        using var client1 = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeApproverKey);
+        using var client2 = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeApproverKey);
+
+        var approveTask = client1.PostAsync($"/api/expenses/{expenseId}/approve", null);
+        var rejectTask = client2.PostAsJsonAsync($"/api/expenses/{expenseId}/reject", new { reason = "Race reject" });
+        await Task.WhenAll(approveTask, rejectTask);
+
+        var approveResp = await approveTask;
+        var rejectResp = await rejectTask;
+
+        Assert.True(
+            (approveResp.StatusCode == HttpStatusCode.OK && rejectResp.StatusCode == HttpStatusCode.Conflict) ||
+            (approveResp.StatusCode == HttpStatusCode.Conflict && rejectResp.StatusCode == HttpStatusCode.OK),
+            $"Expected one 200 and one 409, got Approve={approveResp.StatusCode}, Reject={rejectResp.StatusCode}");
+
+        await using var sysDb = factory.CreateSystemDbContext();
+        var expense = await sysDb.Expenses.IgnoreQueryFilters().SingleAsync(e => e.Id == expenseId);
+        var outboxCount = await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId);
+
+        if (approveResp.StatusCode == HttpStatusCode.OK)
+        {
+            Assert.Equal(ExpenseStatus.Approved, expense.Status);
+            Assert.Equal(1, outboxCount);
+        }
+        else
+        {
+            Assert.Equal(ExpenseStatus.Rejected, expense.Status);
+            Assert.Equal(0, outboxCount);
+        }
+    }
+
+    [Fact]
+    public async Task Approve_WhenOutboxInsertFails_RollsBackExpenseStatusToPending()
+    {
+        var failOutboxInterceptor = new FailOutboxInsertInterceptor();
+
+        await using var factory = TeamExpenseApiFactory.Create(
+            disableOutboxWorker: true,
+            configureTestServices: services =>
+            {
+                services.RemoveAll<DbContextOptions<AppDbContext>>();
+                services.AddDbContext<AppDbContext>((sp, options) =>
+                {
+                    options.UseSqlite($"Data Source={failOutboxInterceptor.DatabasePath}");
+                    options.AddInterceptors(
+                        sp.GetRequiredService<SqlitePragmaInterceptor>(),
+                        failOutboxInterceptor);
+                }, optionsLifetime: ServiceLifetime.Singleton);
+            });
+
+        failOutboxInterceptor.DatabasePath = factory.DatabasePath;
+        await factory.InitializeAsync();
+
+        var expenseId = await CreateExpenseAsync(factory, TeamExpenseApiFactory.AcmeEmployeeKey, 60.00m);
+        failOutboxInterceptor.Arm();
+
+        using var approver = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeApproverKey);
+        var response = await approver.PostAsync($"/api/expenses/{expenseId}/approve", null);
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+
+        await using var sysDb = factory.CreateSystemDbContext();
+        var expense = await sysDb.Expenses.IgnoreQueryFilters().AsNoTracking().SingleAsync(e => e.Id == expenseId);
+        Assert.Equal(ExpenseStatus.Pending, expense.Status);
+        Assert.Null(expense.ReviewedByUserId);
+        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId));
+    }
+
+    [Fact]
     public async Task OutboxWorker_RecoversPendingMessagesAfterApplicationRestart_AndLogsUniqueMessageId()
     {
         var sharedTempDir = Path.Combine(Path.GetTempPath(), "teamexpense-outbox-recovery", Guid.NewGuid().ToString("N"));
@@ -462,6 +554,47 @@ public sealed class ApprovalAndOutboxTests
             }
 
             return await base.ReaderExecutedAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class FailOutboxInsertInterceptor : DbCommandInterceptor
+    {
+        private int _armed;
+
+        public string DatabasePath { get; set; } = string.Empty;
+
+        public void Arm() => Interlocked.Exchange(ref _armed, 1);
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (_armed == 1 &&
+                command.CommandText.Contains("INSERT INTO \"OutboxMessages\"", StringComparison.Ordinal) &&
+                Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                throw new InvalidOperationException("Simulated OutboxMessages persistence failure.");
+            }
+
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (_armed == 1 &&
+                command.CommandText.Contains("INSERT INTO \"OutboxMessages\"", StringComparison.Ordinal) &&
+                Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                throw new InvalidOperationException("Simulated OutboxMessages persistence failure.");
+            }
+
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
         }
     }
 }

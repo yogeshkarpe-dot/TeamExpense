@@ -14,10 +14,14 @@ namespace TeamExpense.Api.Controllers;
 public sealed class ExpensesController : ControllerBase
 {
     private readonly IExpenseService _expenseService;
+    private readonly ICategorySuggester _categorySuggester;
 
-    public ExpensesController(IExpenseService expenseService)
+    public ExpensesController(
+        IExpenseService expenseService,
+        ICategorySuggester categorySuggester)
     {
         _expenseService = expenseService;
+        _categorySuggester = categorySuggester;
     }
 
     [HttpPost]
@@ -114,5 +118,17 @@ public sealed class ExpensesController : ControllerBase
     {
         var expense = await _expenseService.RejectAsync(id, request?.Reason, cancellationToken);
         return Ok(expense);
+    }
+
+    [HttpPost("suggest-category")]
+    [ProducesResponseType<SuggestCategoryResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<SuggestCategoryResponse>> SuggestCategoryAsync(
+        [FromBody] SuggestCategoryRequest request,
+        CancellationToken cancellationToken)
+    {
+        var suggestion = await _categorySuggester.SuggestAsync(request.Description, cancellationToken);
+        return Ok(suggestion);
     }
 }

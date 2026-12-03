@@ -76,3 +76,15 @@ public sealed record MonthlyTotalResponse(
     decimal TotalAmount,
     string Currency,
     DateTime ComputedAtUtc);
+
+public sealed class SuggestCategoryRequest
+{
+    [Required(ErrorMessage = "Description is required.")]
+    [StringLength(500, MinimumLength = 1)]
+    public string Description { get; set; } = string.Empty;
+}
+
+public sealed record SuggestCategoryResponse(
+    string SuggestedCategory,
+    bool FallbackUsed,
+    string? FallbackReason);

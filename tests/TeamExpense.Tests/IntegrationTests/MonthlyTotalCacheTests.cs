@@ -177,6 +177,22 @@ public sealed class MonthlyTotalCacheTests
             "/api/expenses/monthly-total?year=2026&month=12", JsonOptions);
         Assert.True(readAfterReject!.ComputedAtUtc > readBeforeReject!.ComputedAtUtc);
         Assert.Equal(8000L, readAfterReject.TotalMinorUnits);
+
+        // Mutating an adjacent month (Nov 2026) or foreign tenant must NOT invalidate Acme Dec 2026 cache
+        using var globexEmployee = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.GlobexEmployeeKey);
+        var globexDecBefore = await globexEmployee.GetFromJsonAsync<MonthlyTotalResponse>(
+            "/api/expenses/monthly-total?year=2026&month=12", JsonOptions);
+
+        var novId = await CreateExpenseAsync(acmeEmployee, 45.00m, "2026-11-15");
+        Assert.Equal(HttpStatusCode.OK, (await acmeApprover.PostAsync($"/api/expenses/{novId}/approve", null)).StatusCode);
+
+        var acmeDecAfterNovApprove = await acmeEmployee.GetFromJsonAsync<MonthlyTotalResponse>(
+            "/api/expenses/monthly-total?year=2026&month=12", JsonOptions);
+        var globexDecAfterAcmeNovApprove = await globexEmployee.GetFromJsonAsync<MonthlyTotalResponse>(
+            "/api/expenses/monthly-total?year=2026&month=12", JsonOptions);
+
+        Assert.Equal(readAfterReject.ComputedAtUtc, acmeDecAfterNovApprove!.ComputedAtUtc);
+        Assert.Equal(globexDecBefore!.ComputedAtUtc, globexDecAfterAcmeNovApprove!.ComputedAtUtc);
     }
 
     [Fact]

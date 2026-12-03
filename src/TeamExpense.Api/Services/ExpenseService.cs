@@ -169,6 +169,11 @@ public sealed class ExpenseService : IExpenseService
             throw new ValidationException("fromDate cannot be later than toDate.");
         }
 
+        if (status.HasValue && !Enum.IsDefined(status.Value))
+        {
+            throw new ValidationException("Invalid status filter value.");
+        }
+
         var query = _db.Expenses.AsNoTracking();
 
         if (fromDate.HasValue)
