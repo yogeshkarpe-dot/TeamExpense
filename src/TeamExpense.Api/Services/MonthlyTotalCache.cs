@@ -35,30 +35,30 @@ public interface IMonthlyTotalCache
 }
 
 /// <summary>
-/// Cache-aside store for per-company approved monthly expense totals using IMemoryCache
-/// (5-minute absolute expiration) and per-key SemaphoreSlim synchronization.
-/// Assumes single-instance deployment because IMemoryCache and in-process locks are node-local.
+/// Cache-aside store for per-company approved monthly expense totals computed from the
+/// authenticated tenant's dedicated database, using IMemoryCache (5-minute expiration) and
+/// per-key SemaphoreSlim synchronization.
 /// </summary>
 public sealed class MonthlyTotalCache : IMonthlyTotalCache
 {
     public static readonly TimeSpan CacheExpiration = TimeSpan.FromMinutes(5);
 
     private readonly IMemoryCache _cache;
-    private readonly AppDbContext _db;
+    private readonly ITenantDbContextFactory _tenantDbFactory;
     private readonly MonthlyTotalLockStore _lockStore;
 
     public MonthlyTotalCache(
         IMemoryCache cache,
-        AppDbContext db,
+        ITenantDbContextFactory tenantDbFactory,
         MonthlyTotalLockStore lockStore)
     {
         _cache = cache;
-        _db = db;
+        _tenantDbFactory = tenantDbFactory;
         _lockStore = lockStore;
     }
 
     public static string BuildCacheKey(Guid companyId, int year, int month) =>
-        $"monthly-total:{companyId:D}:{year:D4}-{month:D2}";
+        $"expenses:monthly-total:{companyId:D}:{year}:{month}";
 
     public async Task<MonthlyTotalResponse> GetMonthlyTotalAsync(
         Guid companyId,
@@ -84,7 +84,9 @@ public sealed class MonthlyTotalCache : IMonthlyTotalCache
             var start = new DateOnly(year, month, 1);
             var end = start.AddMonths(1).AddDays(-1);
 
-            var totalMinorUnits = await _db.Expenses
+            await using var db = await _tenantDbFactory.CreateDbContextAsync(cancellationToken);
+
+            var totalMinorUnits = await db.Expenses
                 .AsNoTracking()
                 .Where(e =>
                     e.CompanyId == companyId &&

@@ -18,25 +18,32 @@ public static class DemoSeedIds
 }
 
 /// <summary>
-/// Applies EF Core migrations safely preserving existing data, and idempotently seeds the two demo
-/// companies/accounts ONLY in Development or Testing environments when enabled.
+/// Migrates MasterDbContext, upgrades existing active tenant databases that exist on disk,
+/// and in Development/Testing idempotently seeds Acme Corp and Globex Inc alongside provisioning
+/// their separate physical SQLite tenant databases.
 /// </summary>
 public sealed class DatabaseInitializer
 {
-    private readonly ISystemDbContextFactory _systemDbFactory;
+    private readonly IDbContextFactory<MasterDbContext> _masterDbFactory;
+    private readonly ITenantProvisioningService _provisioningService;
+    private readonly TenantPathResolver _pathResolver;
     private readonly IHostEnvironment _environment;
     private readonly IOptions<DemoAuthOptions> _demoAuthOptions;
     private readonly IPasswordHasher<User> _passwordHasher;
     private readonly ILogger<DatabaseInitializer> _logger;
 
     public DatabaseInitializer(
-        ISystemDbContextFactory systemDbFactory,
+        IDbContextFactory<MasterDbContext> masterDbFactory,
+        ITenantProvisioningService provisioningService,
+        TenantPathResolver pathResolver,
         IHostEnvironment environment,
         IOptions<DemoAuthOptions> demoAuthOptions,
         IPasswordHasher<User> passwordHasher,
         ILogger<DatabaseInitializer> logger)
     {
-        _systemDbFactory = systemDbFactory;
+        _masterDbFactory = masterDbFactory;
+        _provisioningService = provisioningService;
+        _pathResolver = pathResolver;
         _environment = environment;
         _demoAuthOptions = demoAuthOptions;
         _passwordHasher = passwordHasher;
@@ -45,29 +52,50 @@ public sealed class DatabaseInitializer
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        await using var db = _systemDbFactory.CreateDbContext();
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
 
-        await db.Database.MigrateAsync(cancellationToken);
+        await masterDb.Database.MigrateAsync(cancellationToken);
+        await masterDb.Database.ExecuteSqlRawAsync("PRAGMA journal_mode = WAL;", cancellationToken);
 
-        // Enable WAL mode once at startup for better concurrent read/write behavior in SQLite.
-        await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode = WAL;", cancellationToken);
+        // Migrate any existing Active tenant databases that already exist on disk (never silently recreate missing ones).
+        var existingActiveCompanies = await masterDb.Companies
+            .AsNoTracking()
+            .Where(c => c.ProvisioningStatus == TenantProvisioningStatus.Active)
+            .Select(c => new { c.Id, c.DatabaseName })
+            .ToListAsync(cancellationToken);
+
+        foreach (var company in existingActiveCompanies)
+        {
+            var fullPath = _pathResolver.ValidateAndResolvePath(company.DatabaseName);
+            if (File.Exists(fullPath))
+            {
+                await _provisioningService.ProvisionAndVerifyTenantDatabaseAsync(
+                    company.Id,
+                    company.DatabaseName,
+                    cancellationToken);
+            }
+        }
 
         if (!_environment.IsDevelopment() && !_environment.IsEnvironment("Testing"))
         {
             _logger.LogInformation(
-                "Database migrated; demo data seeding is restricted to Development and Testing environments.");
+                "Master database migrated; demo data seeding is restricted to Development and Testing environments.");
             return;
         }
 
         var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var acmeDbName = TenantPathResolver.GenerateTrustedDatabaseName(DemoSeedIds.AcmeCompanyId);
+        var globexDbName = TenantPathResolver.GenerateTrustedDatabaseName(DemoSeedIds.GlobexCompanyId);
 
-        var companies = new[]
+        var seedCompanies = new[]
         {
             new Company
             {
                 Id = DemoSeedIds.AcmeCompanyId,
                 Slug = "acme",
                 Name = "Acme Corp",
+                DatabaseName = acmeDbName,
+                ProvisioningStatus = TenantProvisioningStatus.Provisioning,
                 IsActive = true,
                 CreatedAtUtc = now
             },
@@ -76,24 +104,38 @@ public sealed class DatabaseInitializer
                 Id = DemoSeedIds.GlobexCompanyId,
                 Slug = "globex",
                 Name = "Globex Inc",
+                DatabaseName = globexDbName,
+                ProvisioningStatus = TenantProvisioningStatus.Provisioning,
                 IsActive = true,
                 CreatedAtUtc = now
             }
         };
 
-        // Startup seeding runs outside a tenant HTTP request and inspects all seeded companies/users.
-        var existingCompanyIds = await db.Companies
-            .IgnoreQueryFilters()
-            .Select(c => c.Id)
-            .ToListAsync(cancellationToken);
+        var seedCompanyIds = seedCompanies.Select(c => c.Id).ToHashSet();
+        var existingSeedCompanies = await masterDb.Companies
+            .Where(c => seedCompanyIds.Contains(c.Id))
+            .ToDictionaryAsync(c => c.Id, cancellationToken);
 
-        var missingCompanies = companies
-            .Where(c => !existingCompanyIds.Contains(c.Id))
-            .ToArray();
+        var addedCompanies = 0;
+        var seedCompanyEntities = new List<Company>(2);
 
-        if (missingCompanies.Length > 0)
+        foreach (var seed in seedCompanies)
         {
-            await db.Companies.AddRangeAsync(missingCompanies, cancellationToken);
+            if (!existingSeedCompanies.TryGetValue(seed.Id, out var existing))
+            {
+                await masterDb.Companies.AddAsync(seed, cancellationToken);
+                seedCompanyEntities.Add(seed);
+                addedCompanies++;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(existing.DatabaseName))
+                {
+                    existing.DatabaseName = seed.DatabaseName;
+                }
+
+                seedCompanyEntities.Add(existing);
+            }
         }
 
         var demoPassword = _demoAuthOptions.Value.Enabled
@@ -148,10 +190,9 @@ public sealed class DatabaseInitializer
             }
         };
 
-        var seededIds = seededUsers.Select(u => u.Id).ToHashSet();
-        var existingSeedUsers = await db.Users
-            .IgnoreQueryFilters()
-            .Where(u => seededIds.Contains(u.Id))
+        var seededUserIds = seededUsers.Select(u => u.Id).ToHashSet();
+        var existingSeedUsers = await masterDb.Users
+            .Where(u => seededUserIds.Contains(u.Id))
             .ToDictionaryAsync(u => u.Id, cancellationToken);
 
         var addedUsers = 0;
@@ -166,7 +207,7 @@ public sealed class DatabaseInitializer
                     seedUser.PasswordHash = _passwordHasher.HashPassword(seedUser, demoPassword);
                 }
 
-                await db.Users.AddAsync(seedUser, cancellationToken);
+                await masterDb.Users.AddAsync(seedUser, cancellationToken);
                 addedUsers++;
             }
             else
@@ -185,16 +226,35 @@ public sealed class DatabaseInitializer
             }
         }
 
-        if (missingCompanies.Length > 0 || addedUsers > 0 || updatedUsers > 0)
+        if (addedCompanies > 0 || addedUsers > 0 || updatedUsers > 0)
         {
-            await db.SaveChangesAsync(cancellationToken);
-            _logger.LogInformation(
-                "Database initialized ({CompanyCount} new companies, {UserCount} new demo users, {UpdatedCount} updated demo users).",
-                missingCompanies.Length, addedUsers, updatedUsers);
+            await masterDb.SaveChangesAsync(cancellationToken);
         }
-        else
+
+        // Provision each seeded company's dedicated SQLite database idempotently and activate when verified.
+        var activated = 0;
+        foreach (var company in seedCompanyEntities)
         {
-            _logger.LogInformation("Database initialized; seed data already present.");
+            await _provisioningService.ProvisionAndVerifyTenantDatabaseAsync(
+                company.Id,
+                company.DatabaseName,
+                cancellationToken);
+
+            if (company.ProvisioningStatus != TenantProvisioningStatus.Active)
+            {
+                company.ProvisioningStatus = TenantProvisioningStatus.Active;
+                company.IsActive = true;
+                activated++;
+            }
         }
+
+        if (activated > 0)
+        {
+            await masterDb.SaveChangesAsync(cancellationToken);
+        }
+
+        _logger.LogInformation(
+            "Database initialized (newCompanies={CompanyCount}, newDemoUsers={UserCount}, updatedDemoUsers={UpdatedCount}, activatedTenants={Activated}).",
+            addedCompanies, addedUsers, updatedUsers, activated);
     }
 }

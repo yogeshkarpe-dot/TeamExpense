@@ -29,23 +29,20 @@ public sealed class AuthService : IAuthService
     private static readonly User DummyUser = new() { Id = Guid.Empty, Email = "dummy@example.invalid" };
     private static readonly string DummyPasswordHash = new PasswordHasher<User>().HashPassword(DummyUser, "DummyPassword!123");
 
-    private readonly AppDbContext _tenantDb;
-    private readonly ISystemDbContextFactory _systemDbFactory;
+    private readonly IDbContextFactory<MasterDbContext> _masterDbFactory;
     private readonly ITenantContext _tenantContext;
     private readonly IPasswordHasher<User> _passwordHasher;
     private readonly IJwtTokenService _jwtTokenService;
     private readonly ILogger<AuthService> _logger;
 
     public AuthService(
-        AppDbContext tenantDb,
-        ISystemDbContextFactory systemDbFactory,
+        IDbContextFactory<MasterDbContext> masterDbFactory,
         ITenantContext tenantContext,
         IPasswordHasher<User> passwordHasher,
         IJwtTokenService jwtTokenService,
         ILogger<AuthService> logger)
     {
-        _tenantDb = tenantDb;
-        _systemDbFactory = systemDbFactory;
+        _masterDbFactory = masterDbFactory;
         _tenantContext = tenantContext;
         _passwordHasher = passwordHasher;
         _jwtTokenService = jwtTokenService;
@@ -64,11 +61,9 @@ public sealed class AuthService : IAuthService
         var codeHash = OnboardingValidationHelper.HashInvitationCode(rawCode);
         var now = DateTime.UtcNow;
 
-        await using var sysDb = _systemDbFactory.CreateDbContext();
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
 
-        // Step 1 (outside explicit tx): narrowly scoped lookup by invitation code hash to avoid SQLite DEFERRED read-to-write lock upgrade issues.
-        var invitation = await sysDb.CompanyInvitations
-            .IgnoreQueryFilters()
+        var invitation = await masterDb.CompanyInvitations
             .AsNoTracking()
             .Include(i => i.Company)
             .FirstOrDefaultAsync(i => i.CodeHash == codeHash, cancellationToken);
@@ -93,9 +88,11 @@ public sealed class AuthService : IAuthService
             throw new ValidationException("Email does not match the invitation.");
         }
 
-        if (invitation.Company is null || !invitation.Company.IsActive)
+        if (invitation.Company is null ||
+            !invitation.Company.IsActive ||
+            invitation.Company.ProvisioningStatus != TenantProvisioningStatus.Active)
         {
-            throw new ConflictException("The company for this invitation is inactive.");
+            throw new ConflictException("The company tenant for this invitation is inactive or unavailable.");
         }
 
         if (!AppPermissions.TryNormalizeInvitationPermission(invitation.Permission, out var canonicalPermission))
@@ -103,8 +100,7 @@ public sealed class AuthService : IAuthService
             throw new ForbiddenException("Invitation contains a disallowed permission.");
         }
 
-        var emailExists = await sysDb.Users
-            .IgnoreQueryFilters()
+        var emailExists = await masterDb.Users
             .AsNoTracking()
             .AnyAsync(u => u.Email == normalizedEmail, cancellationToken);
 
@@ -128,13 +124,9 @@ public sealed class AuthService : IAuthService
         };
         user.PasswordHash = _passwordHasher.HashPassword(user, request.Password);
 
-        await using var transaction = await sysDb.Database.BeginTransactionAsync(cancellationToken);
+        await using var transaction = await masterDb.Database.BeginTransactionAsync(cancellationToken);
 
-        // Step 2 (first SQL statement in tx is UPDATE without ConsumedByUserId yet so FK constraint
-        // is satisfied once User is inserted): SQLite acquires write lock cleanly via busy_timeout
-        // and guarantees single-use consumption even under concurrent requests.
-        var consumedRows = await sysDb.CompanyInvitations
-            .IgnoreQueryFilters()
+        var consumedRows = await masterDb.CompanyInvitations
             .Where(i => i.Id == invitation.Id
                      && i.ConsumedAtUtc == null
                      && i.ExpiresAtUtc > now
@@ -149,11 +141,11 @@ public sealed class AuthService : IAuthService
             throw new ConflictException("This invitation has already been used or has expired.");
         }
 
-        sysDb.Users.Add(user);
+        masterDb.Users.Add(user);
 
         try
         {
-            await sysDb.SaveChangesAsync(cancellationToken);
+            await masterDb.SaveChangesAsync(cancellationToken);
         }
         catch (DbUpdateException ex) when (OnboardingValidationHelper.IsUniqueConstraintViolation(ex))
         {
@@ -161,8 +153,7 @@ public sealed class AuthService : IAuthService
             throw new ConflictException("An account with this email already exists.", ex);
         }
 
-        await sysDb.CompanyInvitations
-            .IgnoreQueryFilters()
+        await masterDb.CompanyInvitations
             .Where(i => i.Id == invitation.Id)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(i => i.ConsumedByUserId, newUserId),
@@ -193,11 +184,9 @@ public sealed class AuthService : IAuthService
         var normalizedEmail = OnboardingValidationHelper.NormalizeEmail(request.Email);
         OnboardingValidationHelper.ValidatePassword(request.Password, enforceMinimumLength: false);
 
-        await using var sysDb = _systemDbFactory.CreateDbContext();
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
 
-        // Narrowly scoped login lookup across tenants by normalized unique email.
-        var user = await sysDb.Users
-            .IgnoreQueryFilters()
+        var user = await masterDb.Users
             .AsNoTracking()
             .Include(u => u.Company)
             .FirstOrDefaultAsync(u => u.Email == normalizedEmail, cancellationToken);
@@ -214,7 +203,10 @@ public sealed class AuthService : IAuthService
             throw new UnauthorizedAccessException("Invalid email or password.");
         }
 
-        if (!user.IsActive || user.Company is null || !user.Company.IsActive)
+        if (!user.IsActive ||
+            user.Company is null ||
+            !user.Company.IsActive ||
+            user.Company.ProvisioningStatus != TenantProvisioningStatus.Active)
         {
             throw new UnauthorizedAccessException("Account or company is inactive.");
         }
@@ -241,9 +233,17 @@ public sealed class AuthService : IAuthService
         var userId = _tenantContext.UserId;
         var companyId = _tenantContext.CompanyId;
 
-        var userRow = await _tenantDb.Users
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
+
+        var userRow = await masterDb.Users
             .AsNoTracking()
-            .Where(u => u.Id == userId)
+            .Where(u =>
+                u.Id == userId &&
+                u.CompanyId == companyId &&
+                u.IsActive &&
+                u.Company != null &&
+                u.Company.IsActive &&
+                u.Company.ProvisioningStatus == TenantProvisioningStatus.Active)
             .Select(u => new
             {
                 u.Id,
@@ -255,7 +255,7 @@ public sealed class AuthService : IAuthService
                 u.IsActive
             })
             .FirstOrDefaultAsync(cancellationToken)
-            ?? throw new NotFoundException($"User '{userId}' was not found in company '{companyId}'.");
+            ?? throw new UnauthorizedAccessException($"Active user '{userId}' was not found in company '{companyId}'.");
 
         var authType = principal.Identity?.AuthenticationType ?? "Unknown";
 

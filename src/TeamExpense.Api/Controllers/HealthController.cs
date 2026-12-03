@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using TeamExpense.Api.Data;
 
 namespace TeamExpense.Api.Controllers;
@@ -9,21 +10,21 @@ namespace TeamExpense.Api.Controllers;
 [AllowAnonymous]
 public sealed class HealthController : ControllerBase
 {
-    private readonly ISystemDbContextFactory _systemDbFactory;
+    private readonly IDbContextFactory<MasterDbContext> _masterDbFactory;
 
-    public HealthController(ISystemDbContextFactory systemDbFactory)
+    public HealthController(IDbContextFactory<MasterDbContext> masterDbFactory)
     {
-        _systemDbFactory = systemDbFactory;
+        _masterDbFactory = masterDbFactory;
     }
 
     [HttpGet]
     [EndpointSummary("Health check")]
-    [EndpointDescription("Verifies SQLite database connectivity without requiring authentication.")]
+    [EndpointDescription("Verifies Master SQLite database connectivity without requiring authentication.")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> GetAsync(CancellationToken cancellationToken)
     {
-        await using var db = _systemDbFactory.CreateDbContext();
+        await using var db = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
         var canConnect = await db.Database.CanConnectAsync(cancellationToken);
 
         if (!canConnect)
@@ -42,4 +43,3 @@ public sealed class HealthController : ControllerBase
         });
     }
 }
-

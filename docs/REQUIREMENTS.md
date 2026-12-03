@@ -129,3 +129,11 @@ Source of truth: [ASSIGNMENT.md](../ASSIGNMENT.md).
 5. **Webhook Caller & Effect:** `POST /webhooks/payment` is called by an external payment provider without a tenant API key; it authenticates via `X-Webhook-Secret` (`Webhook:Secret`) and persists `PaymentWebhookEvents` (`EventId` unique constraint) as the simulated idempotent business effect.
 6. **Outbox Delivery:** Logging a structured message via `ILogger` satisfies notification delivery per `ASSIGNMENT.md`.
 
+
+
+## Database-Per-Tenant Isolation Requirements (Implemented)
+
+- **Physical Data Isolation:** Each active company stores `Expenses` and `OutboxMessages` in a dedicated SQLite database (`tenants/tenant_<companyGuidN>.db`), while `master.db` stores global control-plane entities (`Companies`, `Users`, `CompanyInvitations`, `PaymentWebhookEvents`).
+- **Path & Provisioning Safety:** Tenant database names are server-generated from company UUIDs, canonicalized strictly under the configured tenant directory, and never auto-created during HTTP request handling (`503 Service Unavailable` when missing). Partial provisioning failures mark `Failed`, deactivate unverified admins, and clean up orphaned SQLite files.
+- **Multi-Tenant Worker & Cache Isolation:** `OutboxProcessor` drains pending `ExpenseApproved` outbox rows across all active tenants without `HttpContext` and isolates per-tenant errors; `MonthlyTotalCache` scopes keys by `companyId:D`, `year`, and `month` and invalidates only the affected tenant/month on approval.
+- **Non-Destructive Legacy Upgrade:** `--migrate-legacy --source=<path>` snapshots legacy SQLite + WAL state via `SqliteConnection.BackupDatabase`, copies control-plane and per-tenant records idempotently, and verifies counts and minor-unit sums before activation without modifying `teamexpense.db`.

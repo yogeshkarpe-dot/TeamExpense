@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using TeamExpense.Api.Data;
 using TeamExpense.Api.Domain;
 using TeamExpense.Api.Dtos;
 using TeamExpense.Api.Services;
@@ -49,9 +50,9 @@ public sealed class CategorySuggestionTests
         await factory.InitializeAsync();
 
         int expensesBefore;
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            expensesBefore = await sysDb.Expenses.IgnoreQueryFilters().CountAsync();
+            expensesBefore = await sysDb.Expenses.CountAsync();
         }
 
         using var client = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
@@ -100,9 +101,9 @@ public sealed class CategorySuggestionTests
         Assert.DoesNotContain(factory.CapturedLogs, l => l.Contains(fakeApiKey, StringComparison.Ordinal));
 
         // Suggest endpoint must never create or modify expenses.
-        await using (var sysDbAfter = factory.CreateSystemDbContext())
+        await using (var sysDbAfter = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            Assert.Equal(expensesBefore, await sysDbAfter.Expenses.IgnoreQueryFilters().CountAsync());
+            Assert.Equal(expensesBefore, await sysDbAfter.Expenses.CountAsync());
         }
     }
 

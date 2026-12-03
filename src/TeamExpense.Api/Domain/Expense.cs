@@ -18,9 +18,4 @@ public sealed class Expense : ITenantEntity
     public DateTime CreatedAtUtc { get; set; }
     public DateTime UpdatedAtUtc { get; set; }
     public Guid ConcurrencyToken { get; set; }
-
-    public Company? Company { get; set; }
-    public User? SubmittedByUser { get; set; }
-    public User? ReviewedByUser { get; set; }
 }
-

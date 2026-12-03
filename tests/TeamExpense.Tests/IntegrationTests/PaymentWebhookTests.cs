@@ -68,8 +68,8 @@ public sealed class PaymentWebhookTests
         Assert.False(repeatBody.Processed);
         Assert.Equal(firstBody.ProcessedAtUtc, repeatBody.ProcessedAtUtc);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var count = await sysDb.PaymentWebhookEvents.AsNoTracking().CountAsync(w => w.EventId == "evt-pay-100");
+        await using var masterDb = factory.CreateMasterDbContext();
+        var count = await masterDb.PaymentWebhookEvents.AsNoTracking().CountAsync(w => w.EventId == "evt-pay-100");
         Assert.Equal(1, count);
     }
 
@@ -95,8 +95,8 @@ public sealed class PaymentWebhookTests
         Assert.Single(results, r => r.Processed);
         Assert.Equal(7, results.Count(r => !r.Processed));
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        Assert.Equal(1, await sysDb.PaymentWebhookEvents.AsNoTracking().CountAsync(w => w.EventId == eventId));
+        await using var masterDb = factory.CreateMasterDbContext();
+        Assert.Equal(1, await masterDb.PaymentWebhookEvents.AsNoTracking().CountAsync(w => w.EventId == eventId));
     }
 
     [Fact]
@@ -104,7 +104,6 @@ public sealed class PaymentWebhookTests
     {
         var sharedTempDir = Path.Combine(Path.GetTempPath(), "teamexpense-webhook-restart", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(sharedTempDir);
-        var sharedDbPath = Path.Combine(sharedTempDir, "webhook.db");
 
         try
         {
@@ -112,7 +111,7 @@ public sealed class PaymentWebhookTests
             DateTime firstProcessedAt;
 
             // Instance 1 handles first delivery
-            await using (var app1 = TeamExpenseApiFactory.Create(sharedDbPath, disableOutboxWorker: true))
+            await using (var app1 = TeamExpenseApiFactory.Create(existingRootDirectory: sharedTempDir, disableOutboxWorker: true))
             {
                 await app1.InitializeAsync();
                 using var client1 = app1.CreateClient();
@@ -125,8 +124,8 @@ public sealed class PaymentWebhookTests
                 firstProcessedAt = body1.ProcessedAtUtc;
             }
 
-            // Instance 2 boots against the SAME SQLite file and receives duplicate delivery
-            await using (var app2 = TeamExpenseApiFactory.Create(sharedDbPath, disableOutboxWorker: true))
+            // Instance 2 boots against the SAME Master SQLite directory and receives duplicate delivery
+            await using (var app2 = TeamExpenseApiFactory.Create(existingRootDirectory: sharedTempDir, disableOutboxWorker: true))
             {
                 await app2.InitializeAsync();
                 using var client2 = app2.CreateClient();
@@ -138,8 +137,8 @@ public sealed class PaymentWebhookTests
                 Assert.False(body2.Processed);
                 Assert.Equal(firstProcessedAt, body2.ProcessedAtUtc);
 
-                await using var sysDb = app2.CreateSystemDbContext();
-                Assert.Equal(1, await sysDb.PaymentWebhookEvents.AsNoTracking().CountAsync(w => w.EventId == eventId));
+                await using var masterDb = app2.CreateMasterDbContext();
+                Assert.Equal(1, await masterDb.PaymentWebhookEvents.AsNoTracking().CountAsync(w => w.EventId == eventId));
             }
         }
         finally

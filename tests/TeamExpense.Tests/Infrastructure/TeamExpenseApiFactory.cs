@@ -1,5 +1,5 @@
-using System.Net.Http.Headers;
 using System.Collections.Concurrent;
+using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -20,13 +20,12 @@ using TeamExpense.Api.Exceptions;
 namespace TeamExpense.Tests.Infrastructure;
 
 /// <summary>
-/// Spins up the real API against an isolated, file-backed SQLite database per factory instance.
-/// Registers minimal /__test/* endpoints solely within the test host to exercise auth, policies,
-/// global query filters, and write validation end-to-end without polluting production code.
+/// Spins up the real API against isolated temporary Master and per-tenant SQLite databases per factory instance.
+/// Supports shared root directories for restart-recovery tests while cleaning up only temporary directories created by the factory.
 /// </summary>
 public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
-    private readonly string _tempDirectory;
+    private readonly string _tempRootDirectory;
     private readonly bool _ownsTempDirectory;
     private readonly bool _disableOutboxWorker;
     private readonly Dictionary<string, string?> _configOverrides;
@@ -41,12 +40,12 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
     public const string TestJwtSigningKey = "test-only-256-bit-signing-key-for-team-expense-integration-tests";
 
     public TeamExpenseApiFactory()
-        : this(existingDatabasePath: null, disableOutboxWorker: false, configOverrides: null, configureTestServices: null)
+        : this(existingRootDirectory: null, disableOutboxWorker: false, configOverrides: null, configureTestServices: null)
     {
     }
 
     private TeamExpenseApiFactory(
-        string? existingDatabasePath,
+        string? existingRootDirectory,
         bool disableOutboxWorker,
         Dictionary<string, string?>? configOverrides,
         Action<IServiceCollection>? configureTestServices)
@@ -55,31 +54,35 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
         _configOverrides = configOverrides ?? new Dictionary<string, string?>(StringComparer.Ordinal);
         _configureTestServices = configureTestServices;
 
-        if (string.IsNullOrWhiteSpace(existingDatabasePath))
+        if (string.IsNullOrWhiteSpace(existingRootDirectory))
         {
-            _tempDirectory = Path.Combine(Path.GetTempPath(), "teamexpense-tests", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_tempDirectory);
-            DatabasePath = Path.Combine(_tempDirectory, "teamexpense-test.db");
+            _tempRootDirectory = Path.Combine(Path.GetTempPath(), "teamexpense-tests", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_tempRootDirectory);
             _ownsTempDirectory = true;
         }
         else
         {
-            _tempDirectory = Path.GetDirectoryName(existingDatabasePath)!;
-            DatabasePath = existingDatabasePath;
+            _tempRootDirectory = Path.GetFullPath(existingRootDirectory);
+            Directory.CreateDirectory(_tempRootDirectory);
             _ownsTempDirectory = false;
         }
+
+        MasterDatabasePath = Path.Combine(_tempRootDirectory, "master-test.db");
+        TenantDatabaseRootPath = Path.Combine(_tempRootDirectory, "tenants");
     }
 
-    public string DatabasePath { get; }
-    public string ConnectionString => $"Data Source={DatabasePath}";
+    public string RootDirectory => _tempRootDirectory;
+    public string MasterDatabasePath { get; }
+    public string TenantDatabaseRootPath { get; }
+    public string MasterConnectionString => $"Data Source={MasterDatabasePath}";
     public ConcurrentQueue<string> CapturedLogs { get; } = new();
 
     public static TeamExpenseApiFactory Create(
-        string? existingDatabasePath = null,
+        string? existingRootDirectory = null,
         bool disableOutboxWorker = false,
         Dictionary<string, string?>? configOverrides = null,
         Action<IServiceCollection>? configureTestServices = null) =>
-        new(existingDatabasePath, disableOutboxWorker, configOverrides, configureTestServices);
+        new(existingRootDirectory, disableOutboxWorker, configOverrides, configureTestServices);
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -89,7 +92,8 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
         {
             var settings = new Dictionary<string, string?>(StringComparer.Ordinal)
             {
-                ["ConnectionStrings:DefaultConnection"] = ConnectionString,
+                ["ConnectionStrings:MasterConnection"] = MasterConnectionString,
+                ["Tenancy:TenantDatabaseDirectory"] = TenantDatabaseRootPath,
                 ["Outbox:PollingIntervalMs"] = "100",
                 ["Webhook:Secret"] = WebhookSecret,
                 ["Jwt:SigningKey"] = TestJwtSigningKey,
@@ -147,12 +151,39 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
         return client;
     }
 
-    public AppDbContext CreateSystemDbContext() =>
-        Services.GetRequiredService<ISystemDbContextFactory>().CreateDbContext();
+    public MasterDbContext CreateMasterDbContext() =>
+        Services.GetRequiredService<IDbContextFactory<MasterDbContext>>().CreateDbContext();
+
+    public string GetTenantDatabaseName(Guid companyId)
+    {
+        using var masterDb = CreateMasterDbContext();
+        return masterDb.Companies
+            .AsNoTracking()
+            .Where(c => c.Id == companyId)
+            .Select(c => c.DatabaseName)
+            .Single();
+    }
+
+    public string GetTenantDatabasePath(Guid companyId)
+    {
+        var dbName = GetTenantDatabaseName(companyId);
+        return Services.GetRequiredService<TenantPathResolver>().ValidateAndResolvePath(dbName);
+    }
+
+    public string GetTenantConnectionString(Guid companyId)
+    {
+        var dbName = GetTenantDatabaseName(companyId);
+        return Services.GetRequiredService<TenantPathResolver>().ResolveExistingDatabase(companyId, dbName).ConnectionString;
+    }
+
+    public TenantDbContext CreateTenantDbContext(Guid companyId)
+    {
+        var dbName = GetTenantDatabaseName(companyId);
+        return Services.GetRequiredService<ISystemTenantDbContextFactory>().CreateExistingDbContext(companyId, dbName);
+    }
 
     public Task InitializeAsync()
     {
-        // Force host creation so migrations and seed data run immediately.
         _ = Services;
         return Task.CompletedTask;
     }
@@ -162,9 +193,9 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
         await base.DisposeAsync();
         SqliteConnection.ClearAllPools();
 
-        if (_ownsTempDirectory && Directory.Exists(_tempDirectory))
+        if (_ownsTempDirectory && Directory.Exists(_tempRootDirectory))
         {
-            Directory.Delete(_tempDirectory, recursive: true);
+            Directory.Delete(_tempRootDirectory, recursive: true);
         }
     }
 
@@ -213,11 +244,12 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
                             tenant.Permissions
                         }));
 
-                    endpoints.MapGet("/__test/approver-only", [Authorize(Policy = ApiKeyAuthenticationHandler.ApproverPermission)] () =>
+                    endpoints.MapGet("/__test/approver-only", [Authorize(Policy = AppPermissions.Approver)] () =>
                         Results.Ok(new { authorized = true }));
 
-                    endpoints.MapGet("/__test/expenses", [Authorize] async (AppDbContext db, CancellationToken ct) =>
+                    endpoints.MapGet("/__test/expenses", [Authorize] async (ITenantDbContextFactory tenantDbFactory, CancellationToken ct) =>
                     {
+                        await using var db = await tenantDbFactory.CreateDbContextAsync(ct);
                         var rows = await db.Expenses
                             .AsNoTracking()
                             .Select(e => new { e.Id, e.CompanyId, e.Description })
@@ -228,9 +260,10 @@ public sealed class TeamExpenseApiFactory : WebApplicationFactory<Program>, IAsy
                     endpoints.MapPost("/__test/expenses/write-for-company", [Authorize] async (
                         WriteCompanyRequest request,
                         ITenantContext tenant,
-                        AppDbContext db,
+                        ITenantDbContextFactory tenantDbFactory,
                         CancellationToken ct) =>
                     {
+                        await using var db = await tenantDbFactory.CreateDbContextAsync(ct);
                         var now = DateTime.UtcNow;
                         db.Expenses.Add(new Expense
                         {

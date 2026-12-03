@@ -67,10 +67,16 @@ public sealed class DynamicOnboardingTests
         Assert.False(string.IsNullOrWhiteSpace(body.AccessToken));
         Assert.Equal("Bearer", body.TokenType);
 
-        // Verify password is stored hashed (never plaintext) in SQLite.
-        await using (var sysDb = factory.CreateSystemDbContext())
+        // Verify password is stored hashed (never plaintext) in MasterDbContext and tenant DB file exists.
+        await using (var masterDb = factory.CreateMasterDbContext())
         {
-            var persistedUser = await sysDb.Users.IgnoreQueryFilters().AsNoTracking()
+            var persistedCompany = await masterDb.Companies.AsNoTracking()
+                .SingleAsync(c => c.Id == body.Company.Id);
+            Assert.Equal(TenantProvisioningStatus.Active, persistedCompany.ProvisioningStatus);
+            Assert.Equal(TenantPathResolver.GenerateTrustedDatabaseName(body.Company.Id), persistedCompany.DatabaseName);
+            Assert.True(File.Exists(factory.GetTenantDatabasePath(body.Company.Id)));
+
+            var persistedUser = await masterDb.Users.AsNoTracking()
                 .SingleAsync(u => u.Id == body.Admin.Id);
             Assert.False(string.IsNullOrWhiteSpace(persistedUser.PasswordHash));
             Assert.NotEqual("SuperSecurePassword123!", persistedUser.PasswordHash);
@@ -129,25 +135,18 @@ public sealed class DynamicOnboardingTests
             disableOutboxWorker: true,
             configureTestServices: services =>
             {
-                services.RemoveAll<DbContextOptions<AppDbContext>>();
-                services.AddDbContext<AppDbContext>((sp, options) =>
-                {
-                    options.UseSqlite($"Data Source={interceptor.DatabasePath}");
-                    options.AddInterceptors(
-                        sp.GetRequiredService<SqlitePragmaInterceptor>(),
-                        interceptor);
-                }, optionsLifetime: ServiceLifetime.Singleton);
+                services.AddSingleton<IInterceptor>(interceptor);
             });
 
-        interceptor.DatabasePath = factory.DatabasePath;
         await factory.InitializeAsync();
+        interceptor.DatabasePath = factory.MasterDatabasePath;
 
         int companiesBefore;
         int usersBefore;
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var masterDb = factory.CreateMasterDbContext())
         {
-            companiesBefore = await sysDb.Companies.IgnoreQueryFilters().CountAsync();
-            usersBefore = await sysDb.Users.IgnoreQueryFilters().CountAsync();
+            companiesBefore = await masterDb.Companies.CountAsync();
+            usersBefore = await masterDb.Users.CountAsync();
         }
 
         interceptor.ArmFailure();
@@ -162,11 +161,11 @@ public sealed class DynamicOnboardingTests
 
         Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
 
-        await using (var sysDbAfter = factory.CreateSystemDbContext())
+        await using (var masterDbAfter = factory.CreateMasterDbContext())
         {
-            Assert.Equal(companiesBefore, await sysDbAfter.Companies.IgnoreQueryFilters().CountAsync());
-            Assert.Equal(usersBefore, await sysDbAfter.Users.IgnoreQueryFilters().CountAsync());
-            Assert.False(await sysDbAfter.Companies.IgnoreQueryFilters()
+            Assert.Equal(companiesBefore, await masterDbAfter.Companies.CountAsync());
+            Assert.Equal(usersBefore, await masterDbAfter.Users.CountAsync());
+            Assert.False(await masterDbAfter.Companies
                 .AnyAsync(c => c.Name == "Atomic Rollback Corp"));
         }
     }
@@ -210,9 +209,9 @@ public sealed class DynamicOnboardingTests
         });
         Assert.Equal(HttpStatusCode.Conflict, seededDup.StatusCode);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        Assert.False(await sysDb.Companies.IgnoreQueryFilters().AnyAsync(c => c.Name == "Second Co"));
-        Assert.False(await sysDb.Companies.IgnoreQueryFilters().AnyAsync(c => c.Name == "Third Co"));
+        await using var masterDb = factory.CreateMasterDbContext();
+        Assert.False(await masterDb.Companies.AnyAsync(c => c.Name == "Second Co"));
+        Assert.False(await masterDb.Companies.AnyAsync(c => c.Name == "Third Co"));
     }
 
     [Fact]
@@ -298,9 +297,9 @@ public sealed class DynamicOnboardingTests
         }
 
         // Deactivate user -> both login AND previously issued active JWT are rejected with 401
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var masterDb = factory.CreateMasterDbContext())
         {
-            await sysDb.Users.IgnoreQueryFilters()
+            await masterDb.Users
                 .Where(u => u.Id == registered.Admin.Id)
                 .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsActive, false));
         }
@@ -340,9 +339,9 @@ public sealed class DynamicOnboardingTests
         Assert.Equal(AppPermissions.Employee, invitation.Permission);
         Assert.InRange((invitation.ExpiresAtUtc - invitation.CreatedAtUtc).TotalHours, 23.9, 24.1);
 
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var masterDb = factory.CreateMasterDbContext())
         {
-            var stored = await sysDb.CompanyInvitations.IgnoreQueryFilters().AsNoTracking()
+            var stored = await masterDb.CompanyInvitations.AsNoTracking()
                 .SingleAsync(i => i.Id == invitation.InvitationId);
             Assert.NotEqual(invitation.InvitationCode, stored.CodeHash);
             Assert.Equal(64, stored.CodeHash.Length);
@@ -449,9 +448,9 @@ public sealed class DynamicOnboardingTests
         Assert.Equal(HttpStatusCode.Created, inviteResp.StatusCode);
         var invite = await inviteResp.Content.ReadFromJsonAsync<CreateInvitationResponse>(JsonOptions);
 
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var masterDb = factory.CreateMasterDbContext())
         {
-            await sysDb.CompanyInvitations.IgnoreQueryFilters()
+            await masterDb.CompanyInvitations
                 .Where(i => i.Id == invite!.InvitationId)
                 .ExecuteUpdateAsync(s => s.SetProperty(i => i.ExpiresAtUtc, DateTime.UtcNow.AddMinutes(-1)));
         }
@@ -469,9 +468,9 @@ public sealed class DynamicOnboardingTests
         var problem = await regResp.Content.ReadFromJsonAsync<ProblemDetails>(JsonOptions);
         Assert.Contains("expired", problem?.Detail, StringComparison.OrdinalIgnoreCase);
 
-        await using var sysDbCheck = factory.CreateSystemDbContext();
-        Assert.False(await sysDbCheck.Users.IgnoreQueryFilters().AnyAsync(u => u.Email == "late@expiry.example"));
-        var storedInvite = await sysDbCheck.CompanyInvitations.IgnoreQueryFilters().SingleAsync(i => i.Id == invite.InvitationId);
+        await using var masterDbCheck = factory.CreateMasterDbContext();
+        Assert.False(await masterDbCheck.Users.AnyAsync(u => u.Email == "late@expiry.example"));
+        var storedInvite = await masterDbCheck.CompanyInvitations.SingleAsync(i => i.Id == invite.InvitationId);
         Assert.Null(storedInvite.ConsumedAtUtc);
     }
 
@@ -515,9 +514,9 @@ public sealed class DynamicOnboardingTests
         Assert.Single(responses, r => r.StatusCode == HttpStatusCode.Created);
         Assert.Equal(7, responses.Count(r => r.StatusCode == HttpStatusCode.Conflict));
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        Assert.Equal(1, await sysDb.Users.IgnoreQueryFilters().CountAsync(u => u.Email == "racer@concurrency.example"));
-        var stored = await sysDb.CompanyInvitations.IgnoreQueryFilters().SingleAsync(i => i.Id == invite!.InvitationId);
+        await using var masterDb = factory.CreateMasterDbContext();
+        Assert.Equal(1, await masterDb.Users.CountAsync(u => u.Email == "racer@concurrency.example"));
+        var stored = await masterDb.CompanyInvitations.SingleAsync(i => i.Id == invite!.InvitationId);
         Assert.NotNull(stored.ConsumedAtUtc);
         Assert.NotNull(stored.ConsumedByUserId);
     }

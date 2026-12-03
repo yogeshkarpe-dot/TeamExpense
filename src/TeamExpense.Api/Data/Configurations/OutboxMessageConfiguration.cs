@@ -30,17 +30,12 @@ public sealed class OutboxMessageConfiguration : IEntityTypeConfiguration<Outbox
         builder.Property(m => m.LastError)
             .HasMaxLength(1000);
 
-        builder.HasOne(m => m.Company)
-            .WithMany()
-            .HasForeignKey(m => m.CompanyId)
-            .OnDelete(DeleteBehavior.Restrict);
-
         builder.HasOne(m => m.Expense)
             .WithMany()
             .HasForeignKey(m => m.ExpenseId)
             .OnDelete(DeleteBehavior.Cascade);
 
+        builder.HasIndex(m => m.CompanyId);
         builder.HasIndex(m => new { m.ProcessedAtUtc, m.NextAttemptAtUtc, m.CreatedAtUtc });
     }
 }
-

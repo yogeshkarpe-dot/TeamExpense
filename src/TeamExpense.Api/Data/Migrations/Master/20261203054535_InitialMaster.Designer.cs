@@ -8,11 +8,11 @@ using TeamExpense.Api.Data;
 
 #nullable disable
 
-namespace TeamExpense.Api.Data.Migrations
+namespace TeamExpense.Api.Data.Migrations.Master
 {
-    [DbContext(typeof(AppDbContext))]
-    [Migration("20261203014655_AddDynamicOnboardingAndJwtAuth")]
-    partial class AddDynamicOnboardingAndJwtAuth
+    [DbContext(typeof(MasterDbContext))]
+    [Migration("20261203054535_InitialMaster")]
+    partial class InitialMaster
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -29,6 +29,11 @@ namespace TeamExpense.Api.Data.Migrations
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DatabaseName")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER")
@@ -39,12 +44,20 @@ namespace TeamExpense.Api.Data.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ProvisioningStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Slug")
                         .IsRequired()
                         .HasMaxLength(64)
                         .HasColumnType("TEXT");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("DatabaseName")
+                        .IsUnique();
 
                     b.HasIndex("Slug")
                         .IsUnique();
@@ -103,133 +116,6 @@ namespace TeamExpense.Api.Data.Migrations
                     b.HasIndex("CompanyId", "InvitedEmail", "ExpiresAtUtc");
 
                     b.ToTable("CompanyInvitations", (string)null);
-                });
-
-            modelBuilder.Entity("TeamExpense.Api.Domain.Expense", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("TEXT");
-
-                    b.Property<long>("AmountMinorUnits")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("Category")
-                        .IsRequired()
-                        .HasMaxLength(100)
-                        .HasColumnType("TEXT");
-
-                    b.Property<Guid>("CompanyId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<Guid>("ConcurrencyToken")
-                        .IsConcurrencyToken()
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime>("CreatedAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Currency")
-                        .IsRequired()
-                        .HasMaxLength(3)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Description")
-                        .IsRequired()
-                        .HasMaxLength(500)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateOnly>("ExpenseDate")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime?>("PaidAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("RejectionReason")
-                        .HasMaxLength(500)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime?>("ReviewedAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<Guid?>("ReviewedByUserId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Status")
-                        .IsConcurrencyToken()
-                        .IsRequired()
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<Guid>("SubmittedByUserId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime>("UpdatedAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("ReviewedByUserId");
-
-                    b.HasIndex("SubmittedByUserId");
-
-                    b.HasIndex("CompanyId", "ExpenseDate", "Id")
-                        .IsDescending(false, true, true);
-
-                    b.HasIndex("CompanyId", "Status", "ExpenseDate", "Id")
-                        .IsDescending(false, false, true, true);
-
-                    b.HasIndex("CompanyId", "SubmittedByUserId", "AmountMinorUnits", "ExpenseDate");
-
-                    b.ToTable("Expenses", (string)null);
-                });
-
-            modelBuilder.Entity("TeamExpense.Api.Domain.OutboxMessage", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("TEXT");
-
-                    b.Property<int>("Attempts")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<Guid>("CompanyId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime>("CreatedAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("EventType")
-                        .IsRequired()
-                        .HasMaxLength(100)
-                        .HasColumnType("TEXT");
-
-                    b.Property<Guid>("ExpenseId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("LastError")
-                        .HasMaxLength(1000)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime?>("NextAttemptAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("PayloadJson")
-                        .IsRequired()
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTime?>("ProcessedAtUtc")
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("CompanyId");
-
-                    b.HasIndex("ExpenseId");
-
-                    b.HasIndex("ProcessedAtUtc", "NextAttemptAtUtc", "CreatedAtUtc");
-
-                    b.ToTable("OutboxMessages", (string)null);
                 });
 
             modelBuilder.Entity("TeamExpense.Api.Domain.PaymentWebhookEvent", b =>
@@ -333,51 +219,6 @@ namespace TeamExpense.Api.Data.Migrations
                     b.Navigation("CreatedByUser");
                 });
 
-            modelBuilder.Entity("TeamExpense.Api.Domain.Expense", b =>
-                {
-                    b.HasOne("TeamExpense.Api.Domain.Company", "Company")
-                        .WithMany("Expenses")
-                        .HasForeignKey("CompanyId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.HasOne("TeamExpense.Api.Domain.User", "ReviewedByUser")
-                        .WithMany()
-                        .HasForeignKey("ReviewedByUserId")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.HasOne("TeamExpense.Api.Domain.User", "SubmittedByUser")
-                        .WithMany()
-                        .HasForeignKey("SubmittedByUserId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.Navigation("Company");
-
-                    b.Navigation("ReviewedByUser");
-
-                    b.Navigation("SubmittedByUser");
-                });
-
-            modelBuilder.Entity("TeamExpense.Api.Domain.OutboxMessage", b =>
-                {
-                    b.HasOne("TeamExpense.Api.Domain.Company", "Company")
-                        .WithMany()
-                        .HasForeignKey("CompanyId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.HasOne("TeamExpense.Api.Domain.Expense", "Expense")
-                        .WithMany()
-                        .HasForeignKey("ExpenseId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-
-                    b.Navigation("Company");
-
-                    b.Navigation("Expense");
-                });
-
             modelBuilder.Entity("TeamExpense.Api.Domain.User", b =>
                 {
                     b.HasOne("TeamExpense.Api.Domain.Company", "Company")
@@ -391,8 +232,6 @@ namespace TeamExpense.Api.Data.Migrations
 
             modelBuilder.Entity("TeamExpense.Api.Domain.Company", b =>
                 {
-                    b.Navigation("Expenses");
-
                     b.Navigation("Invitations");
 
                     b.Navigation("Users");

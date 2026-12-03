@@ -54,20 +54,7 @@ public sealed class ExpenseConfiguration : IEntityTypeConfiguration<Expense>
             .IsRequired()
             .IsConcurrencyToken();
 
-        builder.HasOne(e => e.Company)
-            .WithMany(c => c.Expenses)
-            .HasForeignKey(e => e.CompanyId)
-            .OnDelete(DeleteBehavior.Restrict);
-
-        builder.HasOne(e => e.SubmittedByUser)
-            .WithMany()
-            .HasForeignKey(e => e.SubmittedByUserId)
-            .OnDelete(DeleteBehavior.Restrict);
-
-        builder.HasOne(e => e.ReviewedByUser)
-            .WithMany()
-            .HasForeignKey(e => e.ReviewedByUserId)
-            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasIndex(e => e.SubmittedByUserId);
 
         // Composite indexes for fast tenant-scoped filtering, sorting, and duplicate detection at 100k+ rows.
         builder.HasIndex(e => new { e.CompanyId, e.ExpenseDate, e.Id })
@@ -79,4 +66,3 @@ public sealed class ExpenseConfiguration : IEntityTypeConfiguration<Expense>
         builder.HasIndex(e => new { e.CompanyId, e.SubmittedByUserId, e.AmountMinorUnits, e.ExpenseDate });
     }
 }
-

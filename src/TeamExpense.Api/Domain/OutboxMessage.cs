@@ -13,6 +13,5 @@ public sealed class OutboxMessage : ITenantEntity
     public int Attempts { get; set; }
     public string? LastError { get; set; }
 
-    public Company? Company { get; set; }
     public Expense? Expense { get; set; }
 }

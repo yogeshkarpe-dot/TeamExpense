@@ -36,16 +36,19 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
             await initializer.InitializeAsync();
         }
 
-        await using var db = _factory.CreateSystemDbContext();
-        var companies = await db.Companies.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-        var users = await db.Users.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+        await using var masterDb = _factory.CreateMasterDbContext();
+        var companies = await masterDb.Companies.AsNoTracking().ToListAsync();
+        var users = await masterDb.Users.AsNoTracking().ToListAsync();
 
         Assert.Equal(2, companies.Count);
         Assert.Equal(4, users.Count);
+        Assert.All(companies, c => Assert.Equal(TenantProvisioningStatus.Active, c.ProvisioningStatus));
         Assert.Contains(users, u => u.CompanyId == DemoSeedIds.AcmeCompanyId && u.Role == "Employee");
         Assert.Contains(users, u => u.CompanyId == DemoSeedIds.AcmeCompanyId && u.Role == "Approver");
         Assert.Contains(users, u => u.CompanyId == DemoSeedIds.GlobexCompanyId && u.Role == "Employee");
         Assert.Contains(users, u => u.CompanyId == DemoSeedIds.GlobexCompanyId && u.Role == "Approver");
+        Assert.True(File.Exists(_factory.GetTenantDatabasePath(DemoSeedIds.AcmeCompanyId)));
+        Assert.True(File.Exists(_factory.GetTenantDatabasePath(DemoSeedIds.GlobexCompanyId)));
     }
 
     [Fact]
@@ -61,24 +64,34 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
         var badKeyResponse = await client.GetAsync("/__test/whoami");
         Assert.Equal(HttpStatusCode.Unauthorized, badKeyResponse.StatusCode);
 
-        // Verify ITenantContext and AppDbContext fail closed outside an authenticated HTTP request.
+        // Verify ITenantContext, ITenantDbContextFactory, and TenantDbContext fail closed outside an authenticated HTTP request.
         using var scope = _factory.Services.CreateScope();
         var tenantContext = scope.ServiceProvider.GetRequiredService<ITenantContext>();
-        var tenantDb = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var tenantDbFactory = scope.ServiceProvider.GetRequiredService<ITenantDbContextFactory>();
 
         Assert.False(tenantContext.IsAuthenticated);
         Assert.Throws<UnauthorizedAccessException>(() => _ = tenantContext.CompanyId);
         Assert.Throws<UnauthorizedAccessException>(() => _ = tenantContext.UserId);
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => tenantDb.Expenses.ToListAsync());
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => tenantDbFactory.CreateDbContextAsync());
 
-        tenantDb.Companies.Add(new Company
+        var emptyOptions = new DbContextOptionsBuilder<TenantDbContext>()
+            .UseSqlite($"Data Source={_factory.GetTenantDatabasePath(DemoSeedIds.AcmeCompanyId)}")
+            .Options;
+        await using var emptyTenantDb = new TenantDbContext(emptyOptions, Guid.Empty);
+        emptyTenantDb.Expenses.Add(new Expense
         {
             Id = Guid.NewGuid(),
-            Slug = "rogue",
-            Name = "Rogue",
-            CreatedAtUtc = DateTime.UtcNow
+            CompanyId = DemoSeedIds.AcmeCompanyId,
+            SubmittedByUserId = DemoSeedIds.AcmeEmployeeId,
+            AmountMinorUnits = 100,
+            ExpenseDate = new DateOnly(2026, 12, 1),
+            Description = "Unauth",
+            Category = "Meals",
+            CreatedAtUtc = DateTime.UtcNow,
+            UpdatedAtUtc = DateTime.UtcNow,
+            ConcurrencyToken = Guid.NewGuid()
         });
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => tenantDb.SaveChangesAsync());
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => emptyTenantDb.SaveChangesAsync());
     }
 
     [Fact]
@@ -120,9 +133,9 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
         var acmeExpenseId = Guid.NewGuid();
         var globexExpenseId = Guid.NewGuid();
 
-        await using (var sysDb = _factory.CreateSystemDbContext())
+        await using (var acmeDb = _factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            sysDb.Expenses.AddRange(
+            acmeDb.Expenses.Add(
                 new Expense
                 {
                     Id = acmeExpenseId,
@@ -137,7 +150,13 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
                     CreatedAtUtc = now,
                     UpdatedAtUtc = now,
                     ConcurrencyToken = Guid.NewGuid()
-                },
+                });
+            await acmeDb.SaveChangesAsync();
+        }
+
+        await using (var globexDb = _factory.CreateTenantDbContext(DemoSeedIds.GlobexCompanyId))
+        {
+            globexDb.Expenses.Add(
                 new Expense
                 {
                     Id = globexExpenseId,
@@ -153,8 +172,7 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
                     UpdatedAtUtc = now,
                     ConcurrencyToken = Guid.NewGuid()
                 });
-
-            await sysDb.SaveChangesAsync();
+            await globexDb.SaveChangesAsync();
         }
 
         using var acmeClient = _factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
@@ -173,9 +191,8 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
     [Fact]
     public async Task TenantWriteValidation_BlocksCrossTenantWriteWith403ProblemDetails()
     {
-        await using var sysDbBefore = _factory.CreateSystemDbContext();
-        var countBefore = await sysDbBefore.Expenses
-            .IgnoreQueryFilters()
+        await using var globexDbBefore = _factory.CreateTenantDbContext(DemoSeedIds.GlobexCompanyId);
+        var countBefore = await globexDbBefore.Expenses
             .CountAsync(e => e.CompanyId == DemoSeedIds.GlobexCompanyId);
 
         using var acmeClient = _factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
@@ -188,9 +205,8 @@ public sealed class ScaffoldingAndTenantIsolationTests : IClassFixture<TeamExpen
         Assert.NotNull(problem);
         Assert.Equal(403, problem.Status);
 
-        await using var sysDbAfter = _factory.CreateSystemDbContext();
-        var countAfter = await sysDbAfter.Expenses
-            .IgnoreQueryFilters()
+        await using var globexDbAfter = _factory.CreateTenantDbContext(DemoSeedIds.GlobexCompanyId);
+        var countAfter = await globexDbAfter.Expenses
             .CountAsync(e => e.CompanyId == DemoSeedIds.GlobexCompanyId);
         Assert.Equal(countBefore, countAfter);
     }

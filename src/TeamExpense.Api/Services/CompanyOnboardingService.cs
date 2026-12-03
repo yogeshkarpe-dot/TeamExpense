@@ -25,23 +25,23 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
 {
     public static readonly TimeSpan InvitationLifetime = TimeSpan.FromHours(24);
 
-    private readonly AppDbContext _tenantDb;
-    private readonly ISystemDbContextFactory _systemDbFactory;
+    private readonly IDbContextFactory<MasterDbContext> _masterDbFactory;
+    private readonly ITenantProvisioningService _provisioningService;
     private readonly ITenantContext _tenantContext;
     private readonly IPasswordHasher<User> _passwordHasher;
     private readonly IJwtTokenService _jwtTokenService;
     private readonly ILogger<CompanyOnboardingService> _logger;
 
     public CompanyOnboardingService(
-        AppDbContext tenantDb,
-        ISystemDbContextFactory systemDbFactory,
+        IDbContextFactory<MasterDbContext> masterDbFactory,
+        ITenantProvisioningService provisioningService,
         ITenantContext tenantContext,
         IPasswordHasher<User> passwordHasher,
         IJwtTokenService jwtTokenService,
         ILogger<CompanyOnboardingService> logger)
     {
-        _tenantDb = tenantDb;
-        _systemDbFactory = systemDbFactory;
+        _masterDbFactory = masterDbFactory;
+        _provisioningService = provisioningService;
         _tenantContext = tenantContext;
         _passwordHasher = passwordHasher;
         _jwtTokenService = jwtTokenService;
@@ -57,11 +57,9 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
         var normalizedEmail = OnboardingValidationHelper.NormalizeEmail(request.Email);
         OnboardingValidationHelper.ValidatePassword(request.Password, enforceMinimumLength: true);
 
-        await using var sysDb = _systemDbFactory.CreateDbContext();
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
 
-        // Narrowly scoped uniqueness check across tenants for global email login.
-        var emailExists = await sysDb.Users
-            .IgnoreQueryFilters()
+        var emailExists = await masterDb.Users
             .AsNoTracking()
             .AnyAsync(u => u.Email == normalizedEmail, cancellationToken);
 
@@ -72,6 +70,8 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
 
         var now = DateTime.UtcNow;
         var companyId = Guid.NewGuid();
+        var adminUserId = Guid.NewGuid();
+        var databaseName = TenantPathResolver.GenerateTrustedDatabaseName(companyId);
         var adminPermissions = new[] { AppPermissions.CompanyAdmin, AppPermissions.Approver };
 
         var company = new Company
@@ -79,42 +79,69 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
             Id = companyId,
             Slug = OnboardingValidationHelper.BuildUniqueSlug(companyName, companyId),
             Name = companyName,
-            IsActive = true,
+            DatabaseName = databaseName,
+            ProvisioningStatus = TenantProvisioningStatus.Provisioning,
+            IsActive = false,
             CreatedAtUtc = now
         };
 
         var adminUser = new User
         {
-            Id = Guid.NewGuid(),
+            Id = adminUserId,
             CompanyId = companyId,
             Email = normalizedEmail,
             DisplayName = adminName,
             Role = AppPermissions.CompanyAdmin,
             Permissions = AppPermissions.Serialize(adminPermissions),
-            IsActive = true,
+            IsActive = false,
             CreatedAtUtc = now
         };
         adminUser.PasswordHash = _passwordHasher.HashPassword(adminUser, request.Password);
 
-        sysDb.Companies.Add(company);
-        sysDb.Users.Add(adminUser);
+        masterDb.Companies.Add(company);
+        masterDb.Users.Add(adminUser);
 
         try
         {
-            // Single SaveChangesAsync commits Company and initial Admin atomically in SQLite.
-            await sysDb.SaveChangesAsync(cancellationToken);
+            // Step 3-4: Reserve company catalog entry (Provisioning) and initial admin in MasterDbContext.
+            await masterDb.SaveChangesAsync(cancellationToken);
         }
         catch (DbUpdateException ex) when (OnboardingValidationHelper.IsUniqueConstraintViolation(ex))
         {
             throw new ConflictException("An account with this email already exists.", ex);
         }
 
+        try
+        {
+            // Step 5-8: Create physical SQLite tenant database, apply tenant migrations, configure WAL, and verify schema.
+            await _provisioningService.ProvisionAndVerifyTenantDatabaseAsync(
+                companyId,
+                databaseName,
+                cancellationToken);
+
+            // Step 9-10: Activate company and admin ONLY after tenant schema verification succeeded.
+            company.ProvisioningStatus = TenantProvisioningStatus.Active;
+            company.IsActive = true;
+            adminUser.IsActive = true;
+            await masterDb.SaveChangesAsync(cancellationToken);
+        }
+        catch
+        {
+            await _provisioningService.CompensateFailedProvisioningAsync(
+                companyId,
+                databaseName,
+                adminUserId,
+                CancellationToken.None);
+            throw;
+        }
+
         var token = _jwtTokenService.CreateAccessToken(adminUser);
 
         _logger.LogInformation(
-            "Registered new company {CompanyId} ('{CompanySlug}') with initial administrator {AdminUserId}.",
+            "Provisioned tenant company {CompanyId} ('{CompanySlug}', DB='{DatabaseName}') with administrator {AdminUserId}.",
             company.Id,
             company.Slug,
+            company.DatabaseName,
             adminUser.Id);
 
         return new RegisterCompanyResponse(
@@ -129,13 +156,15 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
     {
         var companyId = _tenantContext.CompanyId;
 
-        var company = await _tenantDb.Companies
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
+
+        var company = await masterDb.Companies
             .AsNoTracking()
-            .Where(c => c.Id == companyId)
+            .Where(c => c.Id == companyId && c.IsActive && c.ProvisioningStatus == TenantProvisioningStatus.Active)
             .Select(c => new CompanyResponse(c.Id, c.Slug, c.Name, c.IsActive, c.CreatedAtUtc))
             .FirstOrDefaultAsync(cancellationToken);
 
-        return company ?? throw new NotFoundException($"Company '{companyId}' was not found.");
+        return company ?? throw new NotFoundException($"Active company '{companyId}' was not found.");
     }
 
     public async Task<CreateInvitationResponse> CreateInvitationAsync(
@@ -151,18 +180,31 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
             throw new ValidationException("Invitation permission must be 'Employee' or 'Approver'.");
         }
 
-        await using (var sysDb = _systemDbFactory.CreateDbContext())
-        {
-            // Narrowly scoped check because login emails are globally unique across tenants.
-            var emailAlreadyRegistered = await sysDb.Users
-                .IgnoreQueryFilters()
-                .AsNoTracking()
-                .AnyAsync(u => u.Email == invitedEmail, cancellationToken);
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
 
-            if (emailAlreadyRegistered)
-            {
-                throw new ConflictException("A user with this email already exists.");
-            }
+        var callerActive = await masterDb.Users
+            .AsNoTracking()
+            .AnyAsync(u =>
+                u.Id == createdByUserId &&
+                u.CompanyId == companyId &&
+                u.IsActive &&
+                u.Company != null &&
+                u.Company.IsActive &&
+                u.Company.ProvisioningStatus == TenantProvisioningStatus.Active,
+                cancellationToken);
+
+        if (!callerActive)
+        {
+            throw new UnauthorizedAccessException("Authenticated user or company tenant is invalid or inactive.");
+        }
+
+        var emailAlreadyRegistered = await masterDb.Users
+            .AsNoTracking()
+            .AnyAsync(u => u.Email == invitedEmail, cancellationToken);
+
+        if (emailAlreadyRegistered)
+        {
+            throw new ConflictException("A user with this email already exists.");
         }
 
         var rawCode = OnboardingValidationHelper.GenerateInvitationCode();
@@ -182,9 +224,8 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
             ExpiresAtUtc = expiresAtUtc
         };
 
-        // Persisted through tenant-scoped AppDbContext so ValidateTenantOwnership enforces CompanyId == CurrentCompanyId.
-        _tenantDb.CompanyInvitations.Add(invitation);
-        await _tenantDb.SaveChangesAsync(cancellationToken);
+        masterDb.CompanyInvitations.Add(invitation);
+        await masterDb.SaveChangesAsync(cancellationToken);
 
         _logger.LogInformation(
             "Created invitation {InvitationId} for company {CompanyId} with permission {Permission} by admin {AdminUserId}.",
@@ -203,4 +244,3 @@ public sealed class CompanyOnboardingService : ICompanyOnboardingService
             invitation.ExpiresAtUtc);
     }
 }
-

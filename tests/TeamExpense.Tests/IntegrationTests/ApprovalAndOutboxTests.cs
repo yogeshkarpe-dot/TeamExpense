@@ -44,10 +44,10 @@ public sealed class ApprovalAndOutboxTests
         var rejectForbidden = await employeeClient.PostAsJsonAsync($"/api/expenses/{expenseId}/reject", new { reason = "Nope" });
         Assert.Equal(HttpStatusCode.Forbidden, rejectForbidden.StatusCode);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var expense = await sysDb.Expenses.IgnoreQueryFilters().SingleAsync(e => e.Id == expenseId);
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        var expense = await sysDb.Expenses.SingleAsync(e => e.Id == expenseId);
         Assert.Equal(ExpenseStatus.Pending, expense.Status);
-        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId));
+        Assert.Equal(0, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId));
     }
 
     [Fact]
@@ -69,10 +69,10 @@ public sealed class ApprovalAndOutboxTests
         var selfReject = await approverClient.PostAsJsonAsync($"/api/expenses/{ownExpenseId}/reject", new { reason = "Self reject" });
         Assert.Equal(HttpStatusCode.Forbidden, selfReject.StatusCode);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var expense = await sysDb.Expenses.IgnoreQueryFilters().SingleAsync(e => e.Id == ownExpenseId);
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        var expense = await sysDb.Expenses.SingleAsync(e => e.Id == ownExpenseId);
         Assert.Equal(ExpenseStatus.Pending, expense.Status);
-        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == ownExpenseId));
+        Assert.Equal(0, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == ownExpenseId));
     }
 
     [Fact]
@@ -90,10 +90,10 @@ public sealed class ApprovalAndOutboxTests
         var foreignReject = await globexApprover.PostAsync($"/api/expenses/{acmeExpenseId}/reject", null);
         Assert.Equal(HttpStatusCode.NotFound, foreignReject.StatusCode);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var expense = await sysDb.Expenses.IgnoreQueryFilters().SingleAsync(e => e.Id == acmeExpenseId);
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        var expense = await sysDb.Expenses.SingleAsync(e => e.Id == acmeExpenseId);
         Assert.Equal(ExpenseStatus.Pending, expense.Status);
-        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == acmeExpenseId));
+        Assert.Equal(0, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == acmeExpenseId));
     }
 
     [Fact]
@@ -118,10 +118,9 @@ public sealed class ApprovalAndOutboxTests
         Assert.InRange(approved.ReviewedAtUtc.Value, before, after);
 
         // Verify transactional outbox message created
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
             var outboxMessages = await sysDb.OutboxMessages
-                .IgnoreQueryFilters()
                 .Where(m => m.ExpenseId == expenseId)
                 .ToListAsync();
 
@@ -146,9 +145,9 @@ public sealed class ApprovalAndOutboxTests
             new { reason = "Too late" });
         Assert.Equal(HttpStatusCode.Conflict, rejectAfterApprove.StatusCode);
 
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            Assert.Equal(1, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId));
+            Assert.Equal(1, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId));
         }
     }
 
@@ -177,8 +176,8 @@ public sealed class ApprovalAndOutboxTests
         Assert.Equal(HttpStatusCode.Conflict, (await approverClient.PostAsync($"/api/expenses/{expenseId}/approve", null)).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await approverClient.PostAsync($"/api/expenses/{expenseId}/reject", null)).StatusCode);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId));
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        Assert.Equal(0, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId));
     }
 
     [Fact]
@@ -199,8 +198,8 @@ public sealed class ApprovalAndOutboxTests
         Assert.Single(responses, r => r.StatusCode == HttpStatusCode.OK);
         Assert.Single(responses, r => r.StatusCode == HttpStatusCode.Conflict);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var outboxCount = await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId);
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        var outboxCount = await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId);
         Assert.Equal(1, outboxCount);
     }
 
@@ -213,18 +212,11 @@ public sealed class ApprovalAndOutboxTests
             disableOutboxWorker: true,
             configureTestServices: services =>
             {
-                services.RemoveAll<DbContextOptions<AppDbContext>>();
-                services.AddDbContext<AppDbContext>((sp, options) =>
-                {
-                    options.UseSqlite($"Data Source={raceInterceptor.DatabasePath}");
-                    options.AddInterceptors(
-                        sp.GetRequiredService<SqlitePragmaInterceptor>(),
-                        raceInterceptor);
-                }, optionsLifetime: ServiceLifetime.Singleton);
+                services.AddSingleton<IInterceptor>(raceInterceptor);
             });
 
-        raceInterceptor.DatabasePath = factory.DatabasePath;
         await factory.InitializeAsync();
+        raceInterceptor.DatabasePath = factory.GetTenantDatabasePath(DemoSeedIds.AcmeCompanyId);
 
         var expenseId = await CreateExpenseAsync(factory, TeamExpenseApiFactory.AcmeEmployeeKey, 75.00m);
         raceInterceptor.ArmForExpense(expenseId);
@@ -237,8 +229,8 @@ public sealed class ApprovalAndOutboxTests
         Assert.Equal(409, problem?.Status);
         Assert.Contains("concurrently", problem?.Detail, StringComparison.OrdinalIgnoreCase);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId));
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        Assert.Equal(0, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId));
     }
 
     [Fact]
@@ -281,9 +273,9 @@ public sealed class ApprovalAndOutboxTests
             (approveResp.StatusCode == HttpStatusCode.Conflict && rejectResp.StatusCode == HttpStatusCode.OK),
             $"Expected one 200 and one 409, got Approve={approveResp.StatusCode}, Reject={rejectResp.StatusCode}");
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var expense = await sysDb.Expenses.IgnoreQueryFilters().SingleAsync(e => e.Id == expenseId);
-        var outboxCount = await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId);
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        var expense = await sysDb.Expenses.SingleAsync(e => e.Id == expenseId);
+        var outboxCount = await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId);
 
         if (approveResp.StatusCode == HttpStatusCode.OK)
         {
@@ -306,18 +298,11 @@ public sealed class ApprovalAndOutboxTests
             disableOutboxWorker: true,
             configureTestServices: services =>
             {
-                services.RemoveAll<DbContextOptions<AppDbContext>>();
-                services.AddDbContext<AppDbContext>((sp, options) =>
-                {
-                    options.UseSqlite($"Data Source={failOutboxInterceptor.DatabasePath}");
-                    options.AddInterceptors(
-                        sp.GetRequiredService<SqlitePragmaInterceptor>(),
-                        failOutboxInterceptor);
-                }, optionsLifetime: ServiceLifetime.Singleton);
+                services.AddSingleton<IInterceptor>(failOutboxInterceptor);
             });
 
-        failOutboxInterceptor.DatabasePath = factory.DatabasePath;
         await factory.InitializeAsync();
+        failOutboxInterceptor.DatabasePath = factory.GetTenantDatabasePath(DemoSeedIds.AcmeCompanyId);
 
         var expenseId = await CreateExpenseAsync(factory, TeamExpenseApiFactory.AcmeEmployeeKey, 60.00m);
         failOutboxInterceptor.Arm();
@@ -326,11 +311,11 @@ public sealed class ApprovalAndOutboxTests
         var response = await approver.PostAsync($"/api/expenses/{expenseId}/approve", null);
         Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
 
-        await using var sysDb = factory.CreateSystemDbContext();
-        var expense = await sysDb.Expenses.IgnoreQueryFilters().AsNoTracking().SingleAsync(e => e.Id == expenseId);
+        await using var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+        var expense = await sysDb.Expenses.AsNoTracking().SingleAsync(e => e.Id == expenseId);
         Assert.Equal(ExpenseStatus.Pending, expense.Status);
         Assert.Null(expense.ReviewedByUserId);
-        Assert.Equal(0, await sysDb.OutboxMessages.IgnoreQueryFilters().CountAsync(m => m.ExpenseId == expenseId));
+        Assert.Equal(0, await sysDb.OutboxMessages.CountAsync(m => m.ExpenseId == expenseId));
     }
 
     [Fact]
@@ -338,7 +323,6 @@ public sealed class ApprovalAndOutboxTests
     {
         var sharedTempDir = Path.Combine(Path.GetTempPath(), "teamexpense-outbox-recovery", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(sharedTempDir);
-        var sharedDbPath = Path.Combine(sharedTempDir, "recovery.db");
 
         try
         {
@@ -346,7 +330,7 @@ public sealed class ApprovalAndOutboxTests
             Guid outboxMessageId;
 
             // Phase 1: App 1 commits approval + outbox row while worker is inactive (simulating crash before worker runs).
-            await using (var app1 = TeamExpenseApiFactory.Create(sharedDbPath, disableOutboxWorker: true))
+            await using (var app1 = TeamExpenseApiFactory.Create(existingRootDirectory: sharedTempDir, disableOutboxWorker: true))
             {
                 await app1.InitializeAsync();
                 expenseId = await CreateExpenseAsync(app1, TeamExpenseApiFactory.AcmeEmployeeKey, 150.00m);
@@ -355,14 +339,14 @@ public sealed class ApprovalAndOutboxTests
                 var approve = await approverClient.PostAsync($"/api/expenses/{expenseId}/approve", null);
                 Assert.Equal(HttpStatusCode.OK, approve.StatusCode);
 
-                await using var sysDb = app1.CreateSystemDbContext();
-                var outbox = await sysDb.OutboxMessages.IgnoreQueryFilters().SingleAsync(m => m.ExpenseId == expenseId);
+                await using var sysDb = app1.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
+                var outbox = await sysDb.OutboxMessages.SingleAsync(m => m.ExpenseId == expenseId);
                 Assert.Null(outbox.ProcessedAtUtc);
                 outboxMessageId = outbox.Id;
             }
 
             // Phase 2: App 2 starts against the SAME persistent SQLite database with the BackgroundService enabled.
-            await using (var app2 = TeamExpenseApiFactory.Create(sharedDbPath, disableOutboxWorker: false))
+            await using (var app2 = TeamExpenseApiFactory.Create(existingRootDirectory: sharedTempDir, disableOutboxWorker: false))
             {
                 await app2.InitializeAsync();
                 using var _ = app2.CreateClient(); // Start host + BackgroundService
@@ -371,9 +355,8 @@ public sealed class ApprovalAndOutboxTests
                 var deadline = DateTime.UtcNow.AddSeconds(5);
                 while (DateTime.UtcNow < deadline)
                 {
-                    await using var sysDb = app2.CreateSystemDbContext();
+                    await using var sysDb = app2.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId);
                     processed = await sysDb.OutboxMessages
-                        .IgnoreQueryFilters()
                         .AsNoTracking()
                         .SingleAsync(m => m.Id == outboxMessageId);
 
@@ -433,9 +416,9 @@ public sealed class ApprovalAndOutboxTests
         }
 
         Guid messageId;
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            var msg = await sysDb.OutboxMessages.IgnoreQueryFilters().SingleAsync(m => m.ExpenseId == expenseId);
+            var msg = await sysDb.OutboxMessages.SingleAsync(m => m.ExpenseId == expenseId);
             messageId = msg.Id;
             Assert.Null(msg.ProcessedAtUtc);
             Assert.Equal(1, msg.Attempts);
@@ -454,9 +437,9 @@ public sealed class ApprovalAndOutboxTests
         }
 
         // Simulate backoff elapsed, then a new processor scope processes and marks it processed.
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            var msg = await sysDb.OutboxMessages.IgnoreQueryFilters().SingleAsync(m => m.Id == messageId);
+            var msg = await sysDb.OutboxMessages.SingleAsync(m => m.Id == messageId);
             msg.NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(-1);
             await sysDb.SaveChangesAsync();
         }
@@ -468,9 +451,9 @@ public sealed class ApprovalAndOutboxTests
             Assert.Equal(1, count);
         }
 
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var sysDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            var msg = await sysDb.OutboxMessages.IgnoreQueryFilters().SingleAsync(m => m.Id == messageId);
+            var msg = await sysDb.OutboxMessages.SingleAsync(m => m.Id == messageId);
             Assert.NotNull(msg.ProcessedAtUtc);
             Assert.Equal(2, msg.Attempts);
             Assert.Null(msg.LastError);

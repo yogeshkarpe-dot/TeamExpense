@@ -65,24 +65,27 @@ public interface IOutboxProcessor
 }
 
 /// <summary>
-/// Processes pending transactional outbox messages in bounded batches using privileged system DB access.
-/// Guarantees at-least-once delivery: if the process crashes after logging/sending a notification but before
-/// committing ProcessedAtUtc, the message remains pending and is retried on startup.
+/// Discovers active tenants from MasterDbContext and processes bounded batches of pending outbox messages
+/// across each tenant database using ISystemTenantDbContextFactory (independent of HttpContext).
+/// Guarantees at-least-once delivery and isolates per-tenant failures so one tenant never stalls others.
 /// </summary>
 public sealed class OutboxProcessor : IOutboxProcessor
 {
-    private readonly ISystemDbContextFactory _systemDbFactory;
+    private readonly IDbContextFactory<MasterDbContext> _masterDbFactory;
+    private readonly ISystemTenantDbContextFactory _systemTenantDbFactory;
     private readonly IApprovalNotificationSender _notificationSender;
     private readonly IOptionsMonitor<OutboxOptions> _options;
     private readonly ILogger<OutboxProcessor> _logger;
 
     public OutboxProcessor(
-        ISystemDbContextFactory systemDbFactory,
+        IDbContextFactory<MasterDbContext> masterDbFactory,
+        ISystemTenantDbContextFactory systemTenantDbFactory,
         IApprovalNotificationSender notificationSender,
         IOptionsMonitor<OutboxOptions> options,
         ILogger<OutboxProcessor> logger)
     {
-        _systemDbFactory = systemDbFactory;
+        _masterDbFactory = masterDbFactory;
+        _systemTenantDbFactory = systemTenantDbFactory;
         _notificationSender = notificationSender;
         _options = options;
         _logger = logger;
@@ -96,13 +99,70 @@ public sealed class OutboxProcessor : IOutboxProcessor
         var baseDelaySeconds = Math.Max(1, settings.BaseRetryDelaySeconds);
         var maxDelaySeconds = Math.Max(baseDelaySeconds, settings.MaxRetryDelaySeconds);
 
-        await using var db = _systemDbFactory.CreateDbContext();
+        await using var masterDb = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
+
+        var activeTenants = await masterDb.Companies
+            .AsNoTracking()
+            .Where(c => c.IsActive && c.ProvisioningStatus == TenantProvisioningStatus.Active)
+            .OrderBy(c => c.CreatedAtUtc)
+            .Select(c => new { c.Id, c.DatabaseName })
+            .ToListAsync(cancellationToken);
+
+        if (activeTenants.Count == 0)
+        {
+            return 0;
+        }
+
+        var totalProcessed = 0;
+
+        foreach (var tenant in activeTenants)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                totalProcessed += await ProcessTenantOutboxAsync(
+                    tenant.Id,
+                    tenant.DatabaseName,
+                    batchSize,
+                    maxAttempts,
+                    baseDelaySeconds,
+                    maxDelaySeconds,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // Isolate tenant failures so remaining active tenants continue processing uninterrupted.
+                _logger.LogError(
+                    ex,
+                    "Failed processing outbox for tenant {CompanyId} (Database={DatabaseName}). Continuing with remaining tenants.",
+                    tenant.Id,
+                    tenant.DatabaseName);
+            }
+        }
+
+        return totalProcessed;
+    }
+
+    private async Task<int> ProcessTenantOutboxAsync(
+        Guid companyId,
+        string databaseName,
+        int batchSize,
+        int maxAttempts,
+        int baseDelaySeconds,
+        int maxDelaySeconds,
+        CancellationToken cancellationToken)
+    {
+        await using var db = _systemTenantDbFactory.CreateExistingDbContext(companyId, databaseName);
         var now = DateTime.UtcNow;
 
-        // Background outbox worker runs across all tenants and intentionally bypasses HTTP tenant filters.
         var pendingMessages = await db.OutboxMessages
-            .IgnoreQueryFilters()
-            .Where(m => m.ProcessedAtUtc == null
+            .Where(m => m.CompanyId == companyId
+                     && m.ProcessedAtUtc == null
                      && m.Attempts < maxAttempts
                      && (m.NextAttemptAtUtc == null || m.NextAttemptAtUtc <= now))
             .OrderBy(m => m.CreatedAtUtc)
@@ -143,8 +203,9 @@ public sealed class OutboxProcessor : IOutboxProcessor
 
                 _logger.LogError(
                     ex,
-                    "Failed to process outbox message {OutboxMessageId} (attempt {Attempt}/{MaxAttempts}, nextRetrySeconds={DelaySeconds}).",
+                    "Failed to process outbox message {OutboxMessageId} for company {CompanyId} (attempt {Attempt}/{MaxAttempts}, nextRetrySeconds={DelaySeconds}).",
                     message.Id,
+                    companyId,
                     message.Attempts,
                     maxAttempts,
                     message.Attempts >= maxAttempts ? 0 : delaySeconds);
@@ -166,7 +227,7 @@ public sealed class OutboxProcessor : IOutboxProcessor
 
 /// <summary>
 /// Single-instance background worker that resolves scoped IOutboxProcessor instances via IServiceScopeFactory
-/// to drain persistent outbox messages with at-least-once delivery semantics.
+/// to drain persistent outbox messages across all active tenant databases with at-least-once semantics.
 /// </summary>
 public sealed class OutboxProcessorHostedService : BackgroundService
 {
@@ -186,7 +247,6 @@ public sealed class OutboxProcessorHostedService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Recover any unprocessed outbox messages left in SQLite after a crash or restart.
         await ProcessScopeSafelyAsync(stoppingToken);
 
         var intervalMs = Math.Max(50, _options.CurrentValue.PollingIntervalMs);
@@ -212,7 +272,7 @@ public sealed class OutboxProcessorHostedService : BackgroundService
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Unexpected error while polling persistent outbox.");
+            _logger.LogError(ex, "Unexpected error while polling multi-tenant persistent outbox.");
         }
     }
 }

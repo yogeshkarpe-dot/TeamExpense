@@ -29,3 +29,6 @@ public sealed class ValidationException(string message)
 
 public sealed class ForbiddenException(string message)
     : AppException(StatusCodes.Status403Forbidden, "Forbidden", message);
+
+public sealed class ServiceUnavailableException(string message, Exception? innerException = null)
+    : AppException(StatusCodes.Status503ServiceUnavailable, "Service Unavailable", message, innerException);

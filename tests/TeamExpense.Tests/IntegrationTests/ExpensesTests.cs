@@ -158,9 +158,9 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
         var idBeforeRange = Guid.Parse("22222222-0000-0000-0000-000000000002");
         var idGlobex = Guid.Parse("33333333-0000-0000-0000-000000000003");
 
-        await using (var sysDb = factory.CreateSystemDbContext())
+        await using (var acmeDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
-            sysDb.Expenses.AddRange(
+            acmeDb.Expenses.AddRange(
                 new Expense
                 {
                     Id = idLow,
@@ -222,7 +222,14 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
                     CreatedAtUtc = now,
                     UpdatedAtUtc = now,
                     ConcurrencyToken = Guid.NewGuid()
-                },
+                });
+
+            await acmeDb.SaveChangesAsync();
+        }
+
+        await using (var globexDb = factory.CreateTenantDbContext(DemoSeedIds.GlobexCompanyId))
+        {
+            globexDb.Expenses.Add(
                 new Expense
                 {
                     Id = idGlobex,
@@ -239,7 +246,7 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
                     ConcurrencyToken = Guid.NewGuid()
                 });
 
-            await sysDb.SaveChangesAsync();
+            await globexDb.SaveChangesAsync();
         }
 
         using var acmeClient = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
@@ -477,8 +484,8 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
         using var factory = new TeamExpenseApiFactory();
         await factory.InitializeAsync();
 
-        // Bulk insert 100,000 rows directly into the real SQLite database (50k Acme, 50k Globex).
-        await using (var connection = new SqliteConnection(factory.ConnectionString))
+        // Bulk insert 100,000 rows directly into Acme's isolated tenant SQLite database.
+        await using (var connection = new SqliteConnection(factory.GetTenantConnectionString(DemoSeedIds.AcmeCompanyId)))
         {
             await connection.OpenAsync();
             await using var transaction = await connection.BeginTransactionAsync();
@@ -505,19 +512,16 @@ public sealed class ExpensesTests : IClassFixture<TeamExpenseApiFactory>
             var nowStr = DateTime.UtcNow.ToString("O");
             var acmeCompany = DemoSeedIds.AcmeCompanyId.ToString().ToUpperInvariant();
             var acmeUser = DemoSeedIds.AcmeEmployeeId.ToString().ToUpperInvariant();
-            var globexCompany = DemoSeedIds.GlobexCompanyId.ToString().ToUpperInvariant();
-            var globexUser = DemoSeedIds.GlobexEmployeeId.ToString().ToUpperInvariant();
 
             for (var i = 0; i < 100_000; i++)
             {
-                var isAcme = (i & 1) == 0;
                 pId.Value = Guid.NewGuid().ToString().ToUpperInvariant();
-                pCompany.Value = isAcme ? acmeCompany : globexCompany;
-                pUser.Value = isAcme ? acmeUser : globexUser;
+                pCompany.Value = acmeCompany;
+                pUser.Value = acmeUser;
                 pAmount.Value = 1000 + (i % 500);
                 pDate.Value = baseDate.AddDays(i % 360).ToString("yyyy-MM-dd");
                 pDesc.Value = $"Bulk expense {i}";
-                pStatus.Value = ((i / 2) % 4) switch
+                pStatus.Value = (i % 4) switch
                 {
                     0 => "Pending",
                     1 => "Approved",

@@ -26,11 +26,11 @@ public sealed class DuplicateDetector : IDuplicateDetector
     public const int DayWindow = 3;
     public const double DefaultSimilarityThreshold = 0.60;
 
-    private readonly AppDbContext _db;
+    private readonly ITenantDbContextFactory _tenantDbFactory;
 
-    public DuplicateDetector(AppDbContext db)
+    public DuplicateDetector(ITenantDbContextFactory tenantDbFactory)
     {
-        _db = db;
+        _tenantDbFactory = tenantDbFactory;
     }
 
     public async Task<IReadOnlyList<DuplicateWarningDto>> FindPotentialDuplicatesAsync(
@@ -44,8 +44,10 @@ public sealed class DuplicateDetector : IDuplicateDetector
         var minDate = expenseDate.AddDays(-DayWindow);
         var maxDate = expenseDate.AddDays(DayWindow);
 
+        await using var db = await _tenantDbFactory.CreateDbContextAsync(cancellationToken);
+
         // Narrows candidates in SQL using IX_Expenses_CompanyId_SubmittedByUserId_AmountMinorUnits_ExpenseDate.
-        var candidates = await _db.Expenses
+        var candidates = await db.Expenses
             .AsNoTracking()
             .Where(e =>
                 e.CompanyId == companyId &&

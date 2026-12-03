@@ -19,6 +19,15 @@ public sealed class CompanyConfiguration : IEntityTypeConfiguration<Company>
             .IsRequired()
             .HasMaxLength(200);
 
+        builder.Property(c => c.DatabaseName)
+            .IsRequired()
+            .HasMaxLength(128);
+
+        builder.Property(c => c.ProvisioningStatus)
+            .IsRequired()
+            .HasConversion<string>()
+            .HasMaxLength(32);
+
         builder.Property(c => c.IsActive)
             .IsRequired()
             .HasDefaultValue(true);
@@ -28,6 +37,8 @@ public sealed class CompanyConfiguration : IEntityTypeConfiguration<Company>
 
         builder.HasIndex(c => c.Slug)
             .IsUnique();
+
+        builder.HasIndex(c => c.DatabaseName)
+            .IsUnique();
     }
 }
-

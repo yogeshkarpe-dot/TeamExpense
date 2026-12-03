@@ -97,11 +97,11 @@ public sealed class MonthlyTotalCacheTests
         Assert.Equal(20000L, acmeRead1!.TotalMinorUnits);
         Assert.Equal(75000L, globexRead1!.TotalMinorUnits);
 
-        // Direct DB insert bypassing API should NOT affect cached reads (proving IMemoryCache hit!)
-        await using (var sysDb = factory.CreateSystemDbContext())
+        // Direct DB insert into Acme's tenant DB bypassing API should NOT affect cached reads (proving IMemoryCache hit!)
+        await using (var acmeDb = factory.CreateTenantDbContext(DemoSeedIds.AcmeCompanyId))
         {
             var now = DateTime.UtcNow;
-            sysDb.Expenses.Add(new Expense
+            acmeDb.Expenses.Add(new Expense
             {
                 Id = Guid.NewGuid(),
                 CompanyId = DemoSeedIds.AcmeCompanyId,
@@ -116,7 +116,7 @@ public sealed class MonthlyTotalCacheTests
                 UpdatedAtUtc = now,
                 ConcurrencyToken = Guid.NewGuid()
             });
-            await sysDb.SaveChangesAsync();
+            await acmeDb.SaveChangesAsync();
         }
 
         var acmeCachedRead = await acmeEmployee.GetFromJsonAsync<MonthlyTotalResponse>(
@@ -204,18 +204,11 @@ public sealed class MonthlyTotalCacheTests
             disableOutboxWorker: true,
             configureTestServices: services =>
             {
-                services.RemoveAll<DbContextOptions<AppDbContext>>();
-                services.AddDbContext<AppDbContext>((sp, options) =>
-                {
-                    options.UseSqlite($"Data Source={interceptor.DatabasePath}");
-                    options.AddInterceptors(
-                        sp.GetRequiredService<SqlitePragmaInterceptor>(),
-                        interceptor);
-                }, optionsLifetime: ServiceLifetime.Singleton);
+                services.AddSingleton<IInterceptor>(interceptor);
             });
 
-        interceptor.DatabasePath = factory.DatabasePath;
         await factory.InitializeAsync();
+        interceptor.DatabasePath = factory.GetTenantDatabasePath(DemoSeedIds.AcmeCompanyId);
 
         using var acmeEmployee = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeEmployeeKey);
         using var acmeApprover = factory.CreateAuthenticatedClient(TeamExpenseApiFactory.AcmeApproverKey);

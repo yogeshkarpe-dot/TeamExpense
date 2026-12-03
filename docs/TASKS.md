@@ -69,3 +69,11 @@ Timebox target: **4 hours** total. Update checkboxes only after each milestone i
 - [x] Update `POST /api/expenses/suggest-category` response DTO (`suggestedCategory`, `source`, `isFallback`, `message`), configure per-user + global rate limiting (`UseAuthorization()` before `UseRateLimiter()`), and add Swagger/OpenAPI request/response examples + `README.md` documentation.
 - **Verify:** Deterministic integration tests (`Mock`, `Gemini`, `Fallback`, `429` rate limits, OpenAPI) and all assignment tests pass (`111/111`).
 
+
+
+## Milestone 10 — Database-Per-Tenant Multi-Tenancy Migration
+
+- [x] Split shared `AppDbContext` into control-plane `MasterDbContext` (`Companies`, `Users`, `CompanyInvitations`, `PaymentWebhookEvents`) and per-company `TenantDbContext` (`Expenses`, `OutboxMessages`) with separate `Master` and `Tenant` EF Core migrations.
+- [x] Implement canonical path confinement (`TenantPathResolver`), active tenant/user connection resolution without runtime DB creation (`TenantConnectionResolver`), request/system factories (`ITenantDbContextFactory`, `ISystemTenantDbContextFactory`), and provisioning/compensation (`TenantProvisioningService`).
+- [x] Migrate onboarding, expense CRUD/approval concurrency/outbox, monthly total cache (`expenses:monthly-total:{companyId:D}:{year}:{month}`), webhook idempotency, multi-tenant background outbox worker with per-tenant failure isolation, health checks, and 100k-row tenant benchmark.
+- [x] Implement and verify WAL-safe non-destructive `LegacyDatabaseMigrator` preserving `teamexpense.db`, `DatabasePerTenantTests` integration suite, and updated documentation (`README.md`, `docs/DEMO_WALKTHROUGH.md`, `docs/ARCHITECTURE.md`, `docs/REQUIREMENTS.md`).

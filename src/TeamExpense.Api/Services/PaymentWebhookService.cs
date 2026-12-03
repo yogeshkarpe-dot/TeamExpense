@@ -30,16 +30,16 @@ public interface IPaymentWebhookService
 /// </summary>
 public sealed class PaymentWebhookService : IPaymentWebhookService
 {
-    private readonly ISystemDbContextFactory _systemDbFactory;
+    private readonly IDbContextFactory<MasterDbContext> _masterDbFactory;
     private readonly IOptionsMonitor<WebhookOptions> _webhookOptions;
     private readonly ILogger<PaymentWebhookService> _logger;
 
     public PaymentWebhookService(
-        ISystemDbContextFactory systemDbFactory,
+        IDbContextFactory<MasterDbContext> masterDbFactory,
         IOptionsMonitor<WebhookOptions> webhookOptions,
         ILogger<PaymentWebhookService> logger)
     {
-        _systemDbFactory = systemDbFactory;
+        _masterDbFactory = masterDbFactory;
         _webhookOptions = webhookOptions;
         _logger = logger;
     }
@@ -57,7 +57,7 @@ public sealed class PaymentWebhookService : IPaymentWebhookService
             throw new ValidationException("EventId must be between 1 and 128 non-whitespace characters.");
         }
 
-        await using var db = _systemDbFactory.CreateDbContext();
+        await using var db = await _masterDbFactory.CreateDbContextAsync(cancellationToken);
 
         var id = Guid.NewGuid();
         var now = DateTime.UtcNow;

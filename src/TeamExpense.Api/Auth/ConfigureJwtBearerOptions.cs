@@ -5,12 +5,13 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using TeamExpense.Api.Data;
+using TeamExpense.Api.Domain;
 
 namespace TeamExpense.Api.Auth;
 
 /// <summary>
 /// Configures JWT Bearer validation (issuer, audience, lifetime, HMAC-SHA256 signature)
-/// and verifies that the authenticated user and tenant remain active.
+/// and verifies against MasterDbContext that the authenticated user and tenant remain active.
 /// </summary>
 public sealed class ConfigureJwtBearerOptions : IConfigureNamedOptions<JwtBearerOptions>
 {
@@ -67,24 +68,24 @@ public sealed class ConfigureJwtBearerOptions : IConfigureNamedOptions<JwtBearer
                     return;
                 }
 
-                var systemDbFactory = context.HttpContext.RequestServices.GetRequiredService<ISystemDbContextFactory>();
-                await using var db = systemDbFactory.CreateDbContext();
+                var masterDbFactory = context.HttpContext.RequestServices
+                    .GetRequiredService<IDbContextFactory<MasterDbContext>>();
+                await using var db = await masterDbFactory.CreateDbContextAsync(context.HttpContext.RequestAborted);
 
-                // Narrowly scoped authentication check verifying user and company remain active.
                 var isActive = await db.Users
-                    .IgnoreQueryFilters()
                     .AsNoTracking()
                     .AnyAsync(u =>
                         u.Id == userId &&
                         u.CompanyId == companyId &&
                         u.IsActive &&
                         u.Company != null &&
-                        u.Company.IsActive,
+                        u.Company.IsActive &&
+                        u.Company.ProvisioningStatus == TenantProvisioningStatus.Active,
                         context.HttpContext.RequestAborted);
 
                 if (!isActive)
                 {
-                    context.Fail("User account or company is inactive.");
+                    context.Fail("User account or company tenant is inactive or unavailable.");
                 }
             }
         };
@@ -93,4 +94,3 @@ public sealed class ConfigureJwtBearerOptions : IConfigureNamedOptions<JwtBearer
     public void Configure(JwtBearerOptions options) =>
         Configure(JwtBearerDefaults.AuthenticationScheme, options);
 }
-

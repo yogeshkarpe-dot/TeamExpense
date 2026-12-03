@@ -63,18 +63,18 @@ public sealed class ExpenseService : IExpenseService
             e.CreatedAtUtc,
             e.UpdatedAtUtc);
 
-    private readonly AppDbContext _db;
+    private readonly ITenantDbContextFactory _tenantDbFactory;
     private readonly ITenantContext _tenantContext;
     private readonly IDuplicateDetector _duplicateDetector;
     private readonly IMonthlyTotalCache _monthlyTotalCache;
 
     public ExpenseService(
-        AppDbContext db,
+        ITenantDbContextFactory tenantDbFactory,
         ITenantContext tenantContext,
         IDuplicateDetector duplicateDetector,
         IMonthlyTotalCache monthlyTotalCache)
     {
-        _db = db;
+        _tenantDbFactory = tenantDbFactory;
         _tenantContext = tenantContext;
         _duplicateDetector = duplicateDetector;
         _monthlyTotalCache = monthlyTotalCache;
@@ -124,11 +124,12 @@ public sealed class ExpenseService : IExpenseService
             ConcurrencyToken = Guid.NewGuid()
         };
 
-        _db.Expenses.Add(expense);
+        await using var db = await _tenantDbFactory.CreateDbContextAsync(cancellationToken);
+        db.Expenses.Add(expense);
         await _monthlyTotalCache.ExecuteWithInvalidationAsync(
             companyId,
             expenseDate,
-            ct => _db.SaveChangesAsync(ct),
+            ct => db.SaveChangesAsync(ct),
             cancellationToken);
 
         return new CreateExpenseResponse(MapToResponse(expense), warnings);
@@ -136,10 +137,13 @@ public sealed class ExpenseService : IExpenseService
 
     public async Task<ExpenseResponse> GetByIdAsync(Guid id, CancellationToken cancellationToken)
     {
-        // Global query filter ensures only expenses belonging to _tenantContext.CompanyId are visible.
-        var expense = await _db.Expenses
+        var companyId = _tenantContext.CompanyId;
+        await using var db = await _tenantDbFactory.CreateDbContextAsync(cancellationToken);
+
+        // Tenant DB isolation + explicit CompanyId filter ensures foreign-tenant records are never returned.
+        var expense = await db.Expenses
             .AsNoTracking()
-            .Where(e => e.Id == id)
+            .Where(e => e.Id == id && e.CompanyId == companyId)
             .Select(ProjectToResponse)
             .FirstOrDefaultAsync(cancellationToken);
 
@@ -174,7 +178,12 @@ public sealed class ExpenseService : IExpenseService
             throw new ValidationException("Invalid status filter value.");
         }
 
-        var query = _db.Expenses.AsNoTracking();
+        var companyId = _tenantContext.CompanyId;
+        await using var db = await _tenantDbFactory.CreateDbContextAsync(cancellationToken);
+
+        var query = db.Expenses
+            .AsNoTracking()
+            .Where(e => e.CompanyId == companyId);
 
         if (fromDate.HasValue)
         {
@@ -251,9 +260,13 @@ public sealed class ExpenseService : IExpenseService
         string? rejectionReason,
         CancellationToken cancellationToken)
     {
+        var companyId = _tenantContext.CompanyId;
         var currentUserId = _tenantContext.UserId;
-        var expense = await _db.Expenses
-            .FirstOrDefaultAsync(e => e.Id == id, cancellationToken)
+
+        await using var db = await _tenantDbFactory.CreateDbContextAsync(cancellationToken);
+
+        var expense = await db.Expenses
+            .FirstOrDefaultAsync(e => e.Id == id && e.CompanyId == companyId, cancellationToken)
             ?? throw new NotFoundException($"Expense '{id}' was not found.");
 
         if (expense.SubmittedByUserId == currentUserId)
@@ -288,7 +301,7 @@ public sealed class ExpenseService : IExpenseService
                 expense.ExpenseDate,
                 now));
 
-            _db.OutboxMessages.Add(new OutboxMessage
+            db.OutboxMessages.Add(new OutboxMessage
             {
                 Id = Guid.NewGuid(),
                 CompanyId = expense.CompanyId,
@@ -305,7 +318,7 @@ public sealed class ExpenseService : IExpenseService
             await _monthlyTotalCache.ExecuteWithInvalidationAsync(
                 expense.CompanyId,
                 expense.ExpenseDate,
-                ct => _db.SaveChangesAsync(ct),
+                ct => db.SaveChangesAsync(ct),
                 cancellationToken);
         }
         catch (DbUpdateConcurrencyException ex)

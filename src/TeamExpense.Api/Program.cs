@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Options;
 using TeamExpense.Api.Auth;
 using TeamExpense.Api.Background;
@@ -19,6 +20,8 @@ using TeamExpense.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.Services.Configure<TenancyOptions>(
+    builder.Configuration.GetSection(TenancyOptions.SectionName));
 builder.Services.Configure<DemoAuthOptions>(
     builder.Configuration.GetSection(DemoAuthOptions.SectionName));
 builder.Services.Configure<JwtOptions>(
@@ -35,25 +38,32 @@ builder.Services.Configure<GeminiOptions>(
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
 builder.Services.AddSingleton<SqlitePragmaInterceptor>();
+builder.Services.AddSingleton<IInterceptor>(sp => sp.GetRequiredService<SqlitePragmaInterceptor>());
 builder.Services.AddMemoryCache();
 
-builder.Services.AddDbContext<AppDbContext>((sp, options) =>
+builder.Services.AddDbContextFactory<MasterDbContext>((sp, options) =>
 {
     var configuration = sp.GetRequiredService<IConfiguration>();
-    var connectionString = configuration.GetConnectionString("DefaultConnection")
-        ?? "Data Source=teamexpense.db";
+    var connectionString = configuration.GetConnectionString("MasterConnection")
+        ?? "Data Source=master.db";
 
     options.UseSqlite(connectionString);
-    options.AddInterceptors(sp.GetRequiredService<SqlitePragmaInterceptor>());
-}, optionsLifetime: ServiceLifetime.Singleton);
+    options.AddInterceptors(sp.GetServices<IInterceptor>());
+});
 
-builder.Services.AddSingleton<ISystemDbContextFactory, SystemDbContextFactory>();
+builder.Services.AddSingleton<TenantPathResolver>();
+builder.Services.AddSingleton<ISystemTenantDbContextFactory, SystemTenantDbContextFactory>();
+builder.Services.AddSingleton<ITenantProvisioningService, TenantProvisioningService>();
+builder.Services.AddScoped<ITenantConnectionResolver, TenantConnectionResolver>();
+builder.Services.AddScoped<ITenantDbContextFactory, TenantDbContextFactory>();
+
 builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
 builder.Services.AddSingleton<JwtSigningKeyProvider>();
 builder.Services.AddSingleton<IConfigureOptions<JwtBearerOptions>, ConfigureJwtBearerOptions>();
 builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
 
 builder.Services.AddScoped<DatabaseInitializer>();
+builder.Services.AddScoped<LegacyDatabaseMigrator>();
 builder.Services.AddScoped<ICompanyOnboardingService, CompanyOnboardingService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDuplicateDetector, DuplicateDetector>();
@@ -61,10 +71,9 @@ builder.Services.AddSingleton<MonthlyTotalLockStore>();
 builder.Services.AddScoped<IMonthlyTotalCache, MonthlyTotalCache>();
 builder.Services.AddScoped<IExpenseService, ExpenseService>();
 builder.Services.AddScoped<IPaymentWebhookService, PaymentWebhookService>();
+
 builder.Services.AddHttpClient<GeminiCategorySuggestionProvider>(client =>
 {
-    // CategorySuggestionService owns the configurable TimeoutSeconds CTS so incoming caller
-    // cancellation and provider timeouts can be distinguished cleanly without premature abort.
     client.Timeout = TimeSpan.FromSeconds(100);
 });
 builder.Services.AddKeyedTransient<ICategorySuggestionProvider>(
@@ -148,8 +157,6 @@ builder.Services.AddRateLimiter(options =>
         });
     };
 
-    // Shared global quota limiter applied specifically to the AI category suggestion endpoint
-    // after authentication/authorization succeed.
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
     {
         if (!HttpMethods.IsPost(httpContext.Request.Method) ||
@@ -243,6 +250,24 @@ using (var scope = app.Services.CreateScope())
     // Fail fast on startup if JWT signing configuration is invalid/missing outside Development.
     _ = scope.ServiceProvider.GetRequiredService<JwtSigningKeyProvider>();
 
+    var migrateLegacy = args.Any(a => string.Equals(a, "--migrate-legacy", StringComparison.OrdinalIgnoreCase));
+    if (migrateLegacy)
+    {
+        var sourceArg = args.FirstOrDefault(a => a.StartsWith("--source=", StringComparison.OrdinalIgnoreCase));
+        var sourcePath = sourceArg is not null ? sourceArg.Split('=', 2)[1] : "teamexpense.db";
+        var migrator = scope.ServiceProvider.GetRequiredService<LegacyDatabaseMigrator>();
+        var report = await migrator.MigrateAsync(sourcePath);
+
+        Console.WriteLine($"Legacy Migration Verified from '{report.SourceDatabasePath}':");
+        Console.WriteLine($"  Master: Companies={report.TotalCompaniesVerified} (+{report.CompaniesCopied}), Users={report.TotalUsersVerified} (+{report.UsersCopied}), Invitations={report.TotalInvitationsVerified} (+{report.InvitationsCopied}), Webhooks={report.TotalWebhookEventsVerified} (+{report.WebhookEventsCopied})");
+        foreach (var t in report.TenantSummaries)
+        {
+            Console.WriteLine($"  Tenant {t.CompanyId} ({t.DatabaseName}): Expenses={t.TotalExpensesVerified} (+{t.ExpensesCopied}), Outbox={t.TotalOutboxVerified} (+{t.OutboxMessagesCopied}), TotalMinorUnits={t.TotalMinorUnitsVerified}, ApprovedMinorUnits={t.ApprovedMinorUnitsVerified}");
+        }
+
+        return;
+    }
+
     var initializer = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
     await initializer.InitializeAsync();
 
@@ -251,7 +276,15 @@ using (var scope = app.Services.CreateScope())
 
     if (seedPerfArg is not null || runBenchmark)
     {
-        var systemDbFactory = scope.ServiceProvider.GetRequiredService<ISystemDbContextFactory>();
+        var tenantArg = args.FirstOrDefault(a => a.StartsWith("--tenant=", StringComparison.OrdinalIgnoreCase));
+        var targetCompanyId = tenantArg is not null && Guid.TryParse(tenantArg.Split('=', 2)[1], out var parsedTenant)
+            ? parsedTenant
+            : DemoSeedIds.AcmeCompanyId;
+
+        var masterDbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<MasterDbContext>>();
+        var systemTenantDbFactory = scope.ServiceProvider.GetRequiredService<ISystemTenantDbContextFactory>();
+        var pathResolver = scope.ServiceProvider.GetRequiredService<TenantPathResolver>();
+
         if (seedPerfArg is not null)
         {
             var count = 100_000;
@@ -261,12 +294,12 @@ using (var scope = app.Services.CreateScope())
                 count = parsed;
             }
 
-            await PerformanceSeeder.SeedAsync(systemDbFactory, count);
+            await PerformanceSeeder.SeedAsync(masterDbFactory, systemTenantDbFactory, pathResolver, targetCompanyId, count);
         }
 
         if (runBenchmark)
         {
-            await PerformanceSeeder.RunBenchmarkAsync(systemDbFactory);
+            await PerformanceSeeder.RunBenchmarkAsync(masterDbFactory, systemTenantDbFactory, pathResolver, targetCompanyId);
         }
 
         return;
